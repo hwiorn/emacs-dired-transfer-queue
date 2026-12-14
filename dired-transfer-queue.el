@@ -618,6 +618,10 @@ moves, remote moves, and all copies are queued."
   (interactive)
   (clrhash dtq--rclone-env-cache))
 
+(defun dtq--rclone-env-name (remote)
+  "Return the configuration environment namespace for REMOTE."
+  (upcase (replace-regexp-in-string "[^[:alnum:]]" "_" remote)))
+
 (defun dtq--rclone-env-for-remote (remote &optional use-cache)
   "Project `gopass'/`pass' entry `rclone/<REMOTE>' to `RCLONE_CONFIG_*' vars.
 When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
@@ -628,7 +632,7 @@ When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
           (cdr cached)
         (let* ((entry (concat dtq-rclone-pass-prefix remote))
                (text (dtq--read-pass-full entry))
-               (norm-remote (upcase (replace-regexp-in-string "[^[:alnum:]]" "_" remote)))
+               (norm-remote (dtq--rclone-env-name remote))
                (obscure-keys '("pass" "password" "password2" "key_file_pass"))
                (vars nil))
           (when text
@@ -653,6 +657,9 @@ When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
       (when-let* ((vec (dtq--dissect p)))
         (when (dtq--rclone-method-p (tramp-file-name-method vec))
           (cl-pushnew (tramp-file-name-host vec) remotes :test #'equal))))
+    (let ((names (mapcar #'dtq--rclone-env-name remotes)))
+      (unless (= (length remotes) (length (delete-dups names)))
+        (user-error "Rclone remotes share a credential namespace")))
     (nreverse remotes)))
 
 (defun dtq--process-environment-for-job (job)
@@ -698,8 +705,9 @@ When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
                         (or (> maj 3) (and (= maj 3) (>= min 1)))))))))
   dtq--rsync-supports-info-progress2)
 
-(defun dtq--format-ssh-hop (vec &optional include-port)
-  "Format TRAMP VEC as validated `user@host' (with `:port' if INCLUDE-PORT)."
+(defun dtq--format-ssh-hop (vec &optional include-port rsync)
+  "Format TRAMP VEC as validated `user@host' (with `:port' if INCLUDE-PORT).
+Bracket IPv6 addresses for ProxyJump and RSYNC, not direct SSH."
   (let ((user (tramp-file-name-user vec))
         (host (tramp-file-name-host vec))
         (port (tramp-file-name-port vec)))
@@ -710,14 +718,16 @@ When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
     (when (and port (not (string-empty-p port)) (not (dtq--valid-port-p port)))
       (error "Invalid SSH port: %S" port))
     (concat (if (and user (not (string-empty-p user))) (concat user "@") "")
-            host
+            (if (and (or include-port rsync) (string-match-p ":" host))
+                (concat "[" host "]")
+              host)
             (if (and include-port port (not (string-empty-p port))) (concat ":" port) ""))))
 
 (defun dtq--format-rsync-endpoint (path &optional protect-args)
   "Convert local or TRAMP SSH PATH into an rsync endpoint string.
 When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
   (if-let* ((vec (dtq--dissect path)))
-      (let ((target (dtq--format-ssh-hop vec nil))
+      (let ((target (dtq--format-ssh-hop vec nil t))
             (localname (tramp-file-name-localname vec)))
         (format "%s:%s"
                 target
@@ -811,6 +821,7 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
 (defun dtq--build-rclone-command (job)
   "Build argv list for Tier 2 `rclone' execution of JOB."
   (dtq--check-fast-route job 'rclone)
+  (dtq--rclone-remotes-in-job job)
   (let* ((src (car (dtq-job-sources job)))
          (dst (dtq-job-dest job))
          (subcmd (if (eq (dtq-job-op job) 'move) "move" "copy"))
@@ -823,7 +834,9 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
                (file-directory-p src)
                (not (file-symlink-p src)))
       (let ((base (file-name-nondirectory (directory-file-name src))))
-        (setq dst-ep (concat (string-remove-suffix "/" dst-ep) "/" base))))
+        (setq dst-ep (if (member (tramp-file-name-localname (dtq--dissect dst)) '("" "/"))
+                         (concat dst-ep base)
+                       (concat (string-remove-suffix "/" dst-ep) "/" base)))))
     (pcase (dtq-job-conflict-policy job)
       ('update (setq args (append args '("--update"))))
       ('skip   (setq args (append args '("--ignore-existing")))))
@@ -936,7 +949,8 @@ never appear in `ps' argv or hit ARG_MAX."
                                 (error "Cannot identify moved Trash item"))
                               (let ((print-escape-newlines t))
                                 (princ (format "[DTQ-TRASH-RECORD %S]\n"
-                                               (list :orig orig :trash (car matches) :info nil))))))
+                                               (list :orig orig :trash (car matches)
+                                                     :info nil :file-id source-id))))))
                           (princ (format "[DTQ-PROGRESS %d%%]\n" (/ (* idx 100) total))))))
                      ('delete
                       (setq delete-by-moving-to-trash nil)
@@ -953,11 +967,17 @@ never appear in `ps' argv or hit ARG_MAX."
                         (setq idx (1+ idx))
                         (let* ((orig (plist-get entry :orig))
                                (trashed (plist-get entry :trash))
+                               (expected (plist-get entry :file-id))
                                (parent (and orig (file-name-directory orig))))
                           (when (and trashed orig
                                      (or (file-exists-p trashed) (file-symlink-p trashed)))
                             (if (or (file-exists-p orig) (file-symlink-p orig))
                                 (princ (format "[DTQ-WARN] Skipped undo (target exists): %s\n" orig))
+                              (when (and expected
+                                         (not (equal expected
+                                                     (file-attribute-file-identifier
+                                                      (file-attributes trashed)))))
+                                (error "Trash item changed since deletion: %s" trashed))
                               (when (and parent (not (file-directory-p parent)))
                                 (make-directory parent t))
                               (rename-file trashed orig nil))))
@@ -1024,8 +1044,11 @@ never appear in `ps' argv or hit ARG_MAX."
                        (expand-file-name "Trash/files" (or (getenv "XDG_DATA_HOME")
                                                           "~/.local/share"))))))
       (pcase (car parsed)
-        (`(:orig ,(and (pred stringp) orig) :trash ,(and (pred stringp) trash) :info nil)
+        (`(:orig ,(and (pred stringp) orig) :trash ,(and (pred stringp) trash) :info nil . ,extra)
          (when (and (= (cdr parsed) (length wire))
+                    (or (null extra)
+                        (pcase extra
+                          (`(:file-id (,(pred integerp) ,(pred integerp))) t)))
                     (not (file-remote-p orig))
                     (not (file-remote-p trash))
                     (member orig (mapcar (lambda (src) (directory-file-name (expand-file-name src)))
@@ -1219,7 +1242,8 @@ never appear in `ps' argv or hit ARG_MAX."
                   (dtq--probe-promote-async job))
                 (dtq--start-job job))
             ((error quit)
-             (unless (dtq-job-process job)
+             (when (and (not (dtq-job-process job))
+                        (eq (dtq-job-state job) 'running))
                (setf (dtq-job-state job) 'failed
                      (dtq-job-last-error job) (error-message-string err))
                (when-let* ((script (dtq-job-worker-script job)))
@@ -1372,6 +1396,10 @@ never appear in `ps' argv or hit ARG_MAX."
          (log-name (format " *dtq-log-%s*" (dtq-job-id job)))
          (log-buf (get-buffer-create log-name))
          (process-environment (dtq--process-environment-for-job job)))
+    ;; Credential helpers can yield to timers and interactive cancellation.
+    (unless (and (eq (dtq-job-state job) 'running)
+                 (not (dtq-job-process job)))
+      (user-error "Transfer no longer awaiting launch"))
     (dtq--append-log-bounded
      log-buf
      (format "\n=== [%s] %s (%s) ===\n$ %s\n"
@@ -1397,7 +1425,11 @@ never appear in `ps' argv or hit ARG_MAX."
                      (lambda (p _event)
                        (when (and (eq p (dtq-job-process job))
                                   (memq (process-status p) '(exit signal)))
-                         (dtq--ingest-output job "" t)
+                         (condition-case err
+                             (dtq--ingest-output job "" t)
+                           (error
+                            (message "[DTQ] Final output for %s: %s"
+                                     (dtq-job-id job) (error-message-string err))))
                          (let* ((code (process-exit-status p))
                                 (tail (when (buffer-live-p (process-buffer p))
                                         (with-current-buffer (process-buffer p)
@@ -1541,6 +1573,11 @@ never appear in `ps' argv or hit ARG_MAX."
 (defun dtq-load-state ()
   "Load persisted queue state from `dtq-state-file' and recover crashed jobs.
 Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
+  (when (cl-some (lambda (job)
+                   (or (dtq-job-process job) (dtq-job-retry-timer job)
+                       (eq (dtq-job-state job) 'running)))
+                 dtq--jobs)
+    (user-error "Cannot reload an active transfer queue"))
   (let ((recovered 0)
         (has-orphan nil))
     (when (and dtq-state-file
@@ -1551,7 +1588,11 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
                          (insert-file-contents dtq-state-file)
                          (let ((read-circle nil))
                            (read (current-buffer)))))
-                 (jobs (mapcar #'dtq--deserialize-job (plist-get data :jobs))))
+                 (jobs (if (and (equal (plist-get data :version) 1)
+                                (plist-member data :jobs)
+                                (proper-list-p (plist-get data :jobs)))
+                           (mapcar #'dtq--deserialize-job (plist-get data :jobs))
+                         (error "Unsupported or malformed DTQ state"))))
             (setq dtq--id-counter (max dtq--id-counter (or (plist-get data :id-counter) 0))
                   dtq--staging-files (or (plist-get data :staging) nil)
                   dtq--undo-stack (or (plist-get data :undo-stack) nil)
@@ -1615,7 +1656,7 @@ Splits multi-source `rclone'/`container' or mixed-endpoint jobs automatically."
                           (or (memq first-backend '(rclone container))
                               mixed-endpoints)))
          (groups (if must-split (mapcar #'list src-list) (list src-list)))
-         (last-job nil))
+         (new-jobs nil))
     (dolist (grp groups)
       (let ((job (dtq--make-job
                   :op op
@@ -1625,12 +1666,14 @@ Splits multi-source `rclone'/`container' or mixed-endpoint jobs automatically."
                   :verify-checksum verify-checksum
                   :compress compress
                   :undo-batch undo-batch)))
-        (setq dtq--jobs (append dtq--jobs (list job))
-              last-job job)))
-    (dtq-save-state)
+        (push job new-jobs)))
+    (let ((pending (append dtq--jobs (reverse new-jobs))))
+      (let ((dtq--jobs pending))
+        (dtq-save-state))
+      (setq dtq--jobs pending))
     (unless no-schedule
       (dtq--schedule))
-    last-job))
+    (car new-jobs)))
 
 ;;;###autoload
 (defun dtq-undo-last-trash ()
@@ -2072,18 +2115,39 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
               (buf (get-buffer log-name)))
     (pop-to-buffer buf)))
 
+(defun dtq-ui--check-detachable (job)
+  "Reject replay, untracked trash operations and transfers with a worker."
+  (unless (and (memq (dtq-job-op job) '(copy move))
+               (memq (dtq-job-state job) '(queued paused))
+               (not (dtq-job-pid job))
+               (not (dtq-job-process job)))
+    (user-error "Only idle queued or paused copies and moves can be detached")))
+
 (defun dtq-ui-handoff-detached-at-point ()
-  "Hand off the job at point to a detached `vtermrs' session if available."
+  "Hand off an idle transfer at point to a detached `vtermrs' session."
   (interactive)
-  (if-let* ((job (dtq-ui--job-at-point)))
-      (if (fboundp 'vtermrs-detached-shell-command)
-          (let ((cmdline (mapconcat #'shell-quote-argument (dtq--build-command job) " "))
-                (process-environment (dtq--process-environment-for-job job)))
+  (let ((job (or (dtq-ui--job-at-point) (user-error "No transfer job at point"))))
+    (unless (fboundp 'vtermrs-detached-shell-command)
+      (user-error "vtermrs-detached-shell-command is not available"))
+    (dtq-ui--check-detachable job)
+    ;; Cancellation unlinks the queue's script.  Give the worker its own.
+    (let ((worker (copy-dtq-job job))
+          handed-off)
+      (setf (dtq-job-worker-script worker) nil)
+      (unwind-protect
+          (let* ((cmdline (mapconcat #'shell-quote-argument
+                                     (dtq--build-command worker) " "))
+                 (env (dtq--process-environment-for-job worker)))
+            ;; Credential lookup can yield to the scheduler.
+            (dtq-ui--check-detachable job)
             (dtq-cancel-job job)
-            (vtermrs-detached-shell-command cmdline)
+            (let ((process-environment env))
+              (vtermrs-detached-shell-command cmdline))
+            (setq handed-off t)
             (message "[DTQ] Handed off %s to detached vtermrs session." (dtq-job-id job)))
-        (user-error "vtermrs-detached-shell-command is not available"))
-    (user-error "No transfer job at point")))
+        (unless handed-off
+          (when-let* ((script (dtq-job-worker-script worker)))
+            (when (file-exists-p script) (delete-file script))))))))
 
 (defun dtq-ui--command-bar ()
   "Build the sticky top command bar string for `header-line-format'."
