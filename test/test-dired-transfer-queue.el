@@ -1453,5 +1453,57 @@
     (should-not dtq--undo-stack)))
 
 
+(ert-deftest dtq-test-async-dired-revert-supports-tramp-without-sync-probe ()
+  "Dired reverts (including remote TRAMP) run asynchronously on idle without sync remote I/O."
+  (dtq-test--with-clean-state
+    (let ((dtq--pending-revert-dirs nil)
+          (dtq--revert-timer nil)
+          (scheduled nil)
+          (reverted nil)
+          (sync-tramp-io nil)
+          (job (dtq--make-job :op 'copy
+                              :sources '("/tmp/local.bin")
+                              :dest "/ssh:nas:/data/upload/")))
+      (cl-letf (((symbol-function 'run-with-idle-timer)
+                 (lambda (_secs _rep fn &rest _args)
+                   (setq scheduled fn)
+                   'fake-idle-timer))
+                ((symbol-function 'file-directory-p)
+                 (lambda (p)
+                   (when (dtq--tramp-p p) (setq sync-tramp-io t))
+                   nil)))
+        (dtq--revert-affected-dired-buffers job)
+        (should-not sync-tramp-io)
+        (should (functionp scheduled))
+        (should (member "/ssh:nas:/data/upload/" dtq--pending-revert-dirs)))
+      ;; Simulate remote Dired buffer being reverted asynchronously on idle
+      (let ((buf (generate-new-buffer " *dtq-tramp-dired-test*")))
+        (unwind-protect
+            (progn
+              (with-current-buffer buf
+                (setq major-mode 'dired-mode
+                      default-directory "/ssh:nas:/data/upload/"))
+              (cl-letf (((symbol-function 'revert-buffer)
+                         (lambda (&rest _args) (push default-directory reverted))))
+                (funcall scheduled)
+                (should (member "/ssh:nas:/data/upload/" reverted))))
+          (kill-buffer buf))))))
+
+(ert-deftest dtq-test-reauth-at-point-never-blocks-on-sync-tramp-probe ()
+  "dtq-ui-reauth-at-point must not call synchronous file-exists-p on remote TRAMP paths."
+  (dtq-test--with-clean-state
+    (let ((job (dtq-enqueue 'copy '("/tmp/a") "/ssh:nas:/data/" :no-schedule t))
+          (resumed nil)
+          (sync-probe nil))
+      (setf (dtq-job-state job) 'auth-required)
+      (cl-letf (((symbol-function 'dtq-ui--job-at-point) (lambda () job))
+                ((symbol-function 'file-exists-p)
+                 (lambda (p) (when (dtq--tramp-p p) (setq sync-probe t)) nil))
+                ((symbol-function 'dtq-resume-job)
+                 (lambda (j) (setq resumed (dtq-job-id j)))))
+        (dtq-ui-reauth-at-point)
+        (should-not sync-probe)
+        (should (equal resumed (dtq-job-id job)))))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

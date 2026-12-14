@@ -1385,28 +1385,80 @@ never appear in `ps' argv or hit ARG_MAX."
       (when (> (length my/trash-undo-stack) dtq-undo-max-entries)
         (setcdr (nthcdr (1- dtq-undo-max-entries) my/trash-undo-stack) nil)))))
 
-(defun dtq--revert-affected-dired-buffers (job)
-  "Revert open Dired buffers visiting directories touched by JOB."
-  (let ((dirs (delq nil
-                    (append
-                     (mapcar (lambda (p)
-                               (unless (dtq--tramp-p p)
-                                 (file-name-directory (directory-file-name p))))
-                             (dtq-job-sources job))
-                     (when (and (dtq-job-dest job) (not (dtq--tramp-p (dtq-job-dest job))))
-                       (list (if (file-directory-p (dtq-job-dest job))
-                                 (dtq-job-dest job)
-                               (file-name-directory (directory-file-name (dtq-job-dest job))))))))))
+(defcustom dtq-auto-revert-remote-dired t
+  "When non-nil, asynchronously revert affected remote TRAMP Dired buffers on idle."
+  :type 'boolean
+  :group 'dired-transfer-queue)
+
+(defvar dtq--pending-revert-dirs nil
+  "Deduplicated list of Dired directories queued for async idle revert.")
+
+(defvar dtq--revert-timer nil
+  "Coalescing idle timer flushing `dtq--pending-revert-dirs' asynchronously.")
+
+(defun dtq--normalize-dir-key (dir)
+  "Normalize local or TRAMP DIR string without performing remote I/O."
+  (when (and (stringp dir) (not (string-empty-p dir)))
+    (file-name-as-directory
+     (if (dtq--tramp-p dir) dir (expand-file-name dir)))))
+
+(defun dtq--affected-dirs-for-job (job)
+  "Return affected local and TRAMP dir keys for JOB without sync remote I/O."
+  (let ((dirs nil))
+    (dolist (p (dtq-job-sources job))
+      (when (stringp p)
+        (when-let* ((d (file-name-directory (directory-file-name p))))
+          (cl-pushnew (dtq--normalize-dir-key d) dirs :test #'equal))))
+    (when-let* ((dst (dtq-job-dest job)))
+      (when (stringp dst)
+        (let ((d (cond
+                  ((directory-name-p dst) dst)
+                  ((and (not (dtq--tramp-p dst)) (file-directory-p dst)) dst)
+                  (t (file-name-directory (directory-file-name dst))))))
+          (when d
+            (cl-pushnew (dtq--normalize-dir-key d) dirs :test #'equal))
+          ;; Also include dst itself for TRAMP dirs without trailing slash
+          (when (dtq--tramp-p dst)
+            (cl-pushnew (dtq--normalize-dir-key dst) dirs :test #'equal)))))
+    (delq nil dirs)))
+
+(defun dtq--flush-pending-reverts ()
+  "Asynchronously revert open local and TRAMP Dired buffers on idle."
+  (setq dtq--revert-timer nil)
+  (let ((dirs dtq--pending-revert-dirs)
+        (deferred nil))
+    (setq dtq--pending-revert-dirs nil)
     (when dirs
-      (let ((norm (mapcar (lambda (d) (file-name-as-directory (expand-file-name d))) dirs)))
-        (dolist (buf (buffer-list))
-          (when (buffer-live-p buf)
-            (with-current-buffer buf
-              (when (and (derived-mode-p 'dired-mode)
-                         default-directory
-                         (not (dtq--tramp-p default-directory))
-                         (member (file-name-as-directory (expand-file-name default-directory)) norm))
-                (ignore-errors (revert-buffer nil t t))))))))))
+      (dolist (buf (buffer-list))
+        (when (buffer-live-p buf)
+          (with-current-buffer buf
+            (when (and (derived-mode-p 'dired-mode) default-directory)
+              (let* ((remote (dtq--tramp-p default-directory))
+                     (key (dtq--normalize-dir-key default-directory)))
+                (when (and (member key dirs)
+                           (or (not remote) dtq-auto-revert-remote-dired))
+                  (if remote
+                      ;; Yield immediately if user starts typing during remote TRAMP refresh
+                      (when (eq (while-no-input (ignore-errors (revert-buffer nil t t)) nil) t)
+                        (cl-pushnew key deferred :test #'equal))
+                    (ignore-errors (revert-buffer nil t t)))))))))
+      (when deferred
+        (dolist (d deferred)
+          (cl-pushnew d dtq--pending-revert-dirs :test #'equal))
+        (dtq--schedule-pending-reverts)))))
+
+(defun dtq--schedule-pending-reverts ()
+  "Schedule coalesced non-blocking idle revert of affected Dired buffers."
+  (unless (timerp dtq--revert-timer)
+    (setq dtq--revert-timer
+          (run-with-idle-timer 0.3 nil #'dtq--flush-pending-reverts))))
+
+(defun dtq--revert-affected-dired-buffers (job)
+  "Queue open local and TRAMP Dired buffers touched by JOB for async idle revert."
+  (dolist (d (dtq--affected-dirs-for-job job))
+    (cl-pushnew d dtq--pending-revert-dirs :test #'equal))
+  (when dtq--pending-revert-dirs
+    (dtq--schedule-pending-reverts)))
 
 (defun dtq--handle-job-exit (job exit-code err-text)
   "Transition JOB state after process termination with EXIT-CODE and ERR-TEXT."
@@ -2191,15 +2243,12 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
     (user-error "No transfer job at point")))
 
 (defun dtq-ui-reauth-at-point ()
-  "Re-authenticate (refresh TRAMP/pass/rclone cache) and resume job at point."
+  "Clear auth caches and asynchronously resume the job at point without blocking."
   (interactive)
   (if-let* ((job (dtq-ui--job-at-point)))
-      (let ((remote (or (and (dtq--tramp-p (dtq-job-dest job)) (dtq-job-dest job))
-                        (cl-find-if #'dtq--tramp-p (dtq-job-sources job)))))
+      (progn
         (dtq-rclone-clear-env-cache)
         (setf (dtq-job-fallback-count job) 0)
-        (when remote
-          (ignore-errors (file-exists-p remote)))
         (dtq-resume-job job))
     (user-error "No transfer job at point")))
 
