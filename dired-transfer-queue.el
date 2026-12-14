@@ -1245,10 +1245,10 @@ never appear in `ps' argv or hit ARG_MAX."
                   (dtq--probe-promote-async job))
                 (dtq--start-job job))
             ((error quit)
-             (when (and (not (dtq-job-process job))
-                        (eq (dtq-job-state job) 'running))
-               (setf (dtq-job-state job) 'failed
-                     (dtq-job-last-error job) (error-message-string err))
+             (unless (dtq-job-process job)
+               (when (eq (dtq-job-state job) 'running)
+                 (setf (dtq-job-state job) 'failed
+                       (dtq-job-last-error job) (error-message-string err)))
                (when-let* ((script (dtq-job-worker-script job)))
                  (when (file-exists-p script) (delete-file script))
                  (setf (dtq-job-worker-script job) nil))
@@ -2138,7 +2138,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
     (dtq-ui--check-detachable job)
     ;; Cancellation unlinks the queue's script.  Give the worker its own.
     (let ((worker (copy-dtq-job job))
-          prior-state
+          dispatched
           handed-off)
       (setf (dtq-job-worker-script worker) nil)
       (unwind-protect
@@ -2147,19 +2147,21 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
                  (env (dtq--process-environment-for-job worker)))
             ;; Credential lookup can yield to the scheduler.
             (dtq-ui--check-detachable job)
-            (setq prior-state (dtq-job-state job))
             (dtq-cancel-job job)
             (let ((process-environment env))
+              (setq dispatched t)
               (vtermrs-detached-shell-command cmdline))
             (setq handed-off t)
             (message "[DTQ] Handed off %s to detached vtermrs session." (dtq-job-id job)))
         (unless handed-off
-          (when prior-state
-            (setf (dtq-job-state job) prior-state)
-            (dtq-save-state)
-            (dtq--refresh-ui))
-          (when-let* ((script (dtq-job-worker-script worker)))
-            (when (file-exists-p script) (delete-file script))))))))
+          (if dispatched
+              (progn
+                (setf (dtq-job-last-error job)
+                      "Detached launch uncertain; check the terminal before retrying")
+                (dtq-save-state)
+                (dtq--refresh-ui))
+            (when-let* ((script (dtq-job-worker-script worker)))
+              (when (file-exists-p script) (delete-file script)))))))))
 
 (defun dtq-ui--command-bar ()
   "Build the sticky top command bar string for `header-line-format'."

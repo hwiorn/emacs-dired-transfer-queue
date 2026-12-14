@@ -809,7 +809,7 @@
           (should-not (dtq-job-worker-script job)))
       (delete-directory user-emacs-directory t))))
 
-(ert-deftest dtq-detach-failure-cleans-worker-script ()
+(ert-deftest dtq-detach-uncertain-dispatch-never-requeues ()
   (let* ((user-emacs-directory (file-name-as-directory (make-temp-file "dtq-error" t)))
          (job (dtq-job--create :id "error" :backend 'tramp-worker
                                :sources '("/src") :dest "/dst"))
@@ -826,8 +826,9 @@
                      (user-error "Dispatch failed"))))
           (should-error (dtq-ui-handoff-detached-at-point) :type 'user-error)
           (should script)
-          (should (eq (dtq-job-state job) 'queued))
-          (should-not (file-exists-p script)))
+          (should (eq (dtq-job-state job) 'cancelled))
+          (should (dtq-job-last-error job))
+          (should (file-exists-p script)))
       (delete-directory user-emacs-directory t))))
 
 (ert-deftest dtq-second-invalid-conflict-policy-never-launches ()
@@ -861,6 +862,20 @@
       (should-error (dtq-ui--check-detachable job) :type 'user-error)
       (should-error (dtq-ui--check-detachable
                      (dtq--deserialize-job (dtq--serialize-job job))) :type 'user-error))))
+
+(ert-deftest dtq-pause-during-preparation-cleans-worker ()
+  (dtq-test--with-clean-state
+    (let ((job (dtq-enqueue 'copy '("/tmp/a") "/tmp/b" :no-schedule t))
+          (script (expand-file-name "worker" tmp-dir)))
+      (with-temp-file script)
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j)
+                   (setf (dtq-job-worker-script j) script)
+                   (dtq-pause-job j)
+                   (error "Paused"))))
+        (dtq--schedule)
+        (should (eq (dtq-job-state job) 'paused))
+        (should-not (file-exists-p script))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
