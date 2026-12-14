@@ -205,6 +205,9 @@ Disabled by default for compatibility with macOS/BSD openrsync."
   (backend 'rsync :type symbol)            ; 'rsync | 'rsync-remote | 'rclone | 'container | 'tramp-worker
   (preferred-backend 'rsync :type symbol)  ; original fast backend for promotion
   (remote-stage nil :type symbol)          ; nil | 'same-host | 'direct | 'tunnel
+  (dest-is-dir nil :type symbol)           ; nil | 'dir | 'file (recorded initial intent)
+  (pending-promotion nil :type boolean)    ; runtime flag: promote after active worker finishes
+  (error-class nil :type symbol)           ; runtime error class: nil | 'filesystem | 'unsupported
   (state 'queued :type symbol)             ; 'queued | 'running | 'paused | 'auth-required | 'resumable | 'done | 'failed | 'cancelled
   (conflict-policy 'overwrite :type symbol)
   (verify-checksum nil :type boolean)
@@ -466,7 +469,23 @@ moves, remote moves, and all copies are queued."
                  (memq op '(nil copy))
                  s-hops d-hops
                  (cl-every #'dtq--ssh-method-p (mapcar #'tramp-file-name-method s-hops))
-                 (cl-every #'dtq--ssh-method-p (mapcar #'tramp-file-name-method d-hops)))
+                 (cl-every #'dtq--ssh-method-p (mapcar #'tramp-file-name-method d-hops))
+                 ;; M-R2: require absolute remote paths (avoid unexpanded ~ or relative paths)
+                 (string-prefix-p "/" (tramp-file-name-localname d-vec))
+                 (cl-every (lambda (p)
+                             (let ((v (dtq--dissect p)))
+                               (and v (string-prefix-p "/" (tramp-file-name-localname v)))))
+                           sources)
+                 ;; H-R3: require explicit directory destination so retries never nest paths
+                 (or (> (length sources) 1) (directory-name-p dest))
+                 (let ((same-acct (dtq--same-ssh-account-p (car sources) dest))
+                       (d-user (tramp-file-name-user d-vec))
+                       (d-local (tramp-file-name-localname d-vec)))
+                   (or same-acct
+                       ;; H-R1: preserve destination SSH account explicitly on hostA->hostB
+                       ;; M-R1: require shell-unambiguous dest path across GNU rsync 3.2.4+ & openrsync
+                       (and d-user (not (string-empty-p d-user))
+                            (string-match-p "\\`[A-Za-z0-9_./:@%+=,-]+\\'" d-local)))))
             'rsync-remote)
            (t
             'tramp-worker))))
@@ -521,6 +540,13 @@ moves, remote moves, and all copies are queued."
                              (if (dtq--same-ssh-account-p (car sources) dest)
                                  'same-host
                                'direct))))
+         (dest-is-dir (or (plist-get args :dest-is-dir)
+                          (when (and dest (memq op '(copy move)))
+                            (cond
+                             ((or (> (length sources) 1) (directory-name-p dest)) 'dir)
+                             ((and (not (file-remote-p dest)) (file-directory-p dest)) 'dir)
+                             ((and (not (file-remote-p dest)) (not (file-exists-p dest))) 'file)
+                             (t nil)))))
          (mkey (or (plist-get args :machine-key)
                    (dtq--machine-key-for sources dest)))
          (now (float-time)))
@@ -533,6 +559,7 @@ moves, remote moves, and all copies are queued."
      :backend backend
      :preferred-backend preferred
      :remote-stage remote-stage
+     :dest-is-dir dest-is-dir
      :state (or (plist-get args :state) 'queued)
      :conflict-policy policy
      :verify-checksum (plist-get args :verify-checksum)
@@ -1110,9 +1137,14 @@ never appear in `ps' argv or hit ARG_MAX."
                           (princ "[DTQ-RESTORED]\n"))
                         (princ (format "[DTQ-PROGRESS %d%%]\n" (/ (* idx 100) total)))))
                      (_
-                      (let ((dest-is-dir (or (file-directory-p dest)
-                                             (> (length sources) 1)
-                                             (directory-name-p dest))))
+                      (let* ((recorded-intent ',(dtq-job-dest-is-dir job))
+                             (dest-is-dir
+                              (cond
+                               ((eq recorded-intent 'dir) t)
+                               ((eq recorded-intent 'file) nil)
+                               (t (or (file-directory-p dest)
+                                      (> (length sources) 1)
+                                      (directory-name-p dest))))))
                         (when (and dest-is-dir (not (file-directory-p dest)))
                           (make-directory dest t))
                         (dolist (src sources)
@@ -1129,25 +1161,61 @@ never appear in `ps' argv or hit ARG_MAX."
                                   (if (and (eq op 'copy)
                                            (file-directory-p s)
                                            (not (file-symlink-p s)))
-                                      (progn
-                                        (when (and (or (file-exists-p tgt) (file-symlink-p tgt))
-                                                   (not (file-directory-p tgt)))
-                                          (if (eq policy 'backup)
-                                              (rename-file tgt (format "%s.dtq-%s~" tgt (format-time-string "%Y%m%d%H%M%S%N")) nil)
-                                            (unless (eq policy 'skip)
-                                              (delete-file tgt))))
-                                        (unless (file-directory-p tgt)
-                                          (make-directory tgt t))
-                                        (dolist (child (directory-files s t directory-files-no-dot-files-regexp))
-                                          (push (cons child
-                                                      (expand-file-name
-                                                       (file-name-nondirectory (directory-file-name child))
-                                                       tgt))
-                                                pending)))
+                                      (let* ((true-s (file-truename (directory-file-name s)))
+                                             (tgt-clean (directory-file-name tgt))
+                                             (tgt-parent (file-name-directory tgt-clean))
+                                             (true-tgt
+                                              (if (or (file-exists-p tgt-clean) (file-symlink-p tgt-clean))
+                                                  (file-truename tgt-clean)
+                                                (expand-file-name
+                                                 (file-name-nondirectory tgt-clean)
+                                                 (if (and tgt-parent (file-exists-p tgt-parent))
+                                                     (file-truename tgt-parent)
+                                                   (or tgt-parent "")))))
+                                             (tgt-symlink (file-symlink-p tgt))
+                                             (tgt-exists (or (file-exists-p tgt) tgt-symlink))
+                                             (proceed t))
+                                        ;; H-R5: block self-copy or copying a directory into itself
+                                        (when (or (equal true-s true-tgt)
+                                                  (string-prefix-p (file-name-as-directory true-s)
+                                                                   (file-name-as-directory true-tgt)))
+                                          (error "Cannot copy directory into itself: %s -> %s" s tgt))
+                                        ;; H-R4 & M-R3: check symlink before file-directory-p
+                                        (when (and tgt-exists (or tgt-symlink (not (file-directory-p tgt))))
+                                          (cond
+                                           ((eq policy 'skip)
+                                            (setq proceed nil))
+                                           ((eq policy 'backup)
+                                            (rename-file tgt (format "%s.dtq-%s~" tgt (format-time-string "%Y%m%d%H%M%S%N")) nil))
+                                           (t
+                                            (delete-file tgt))))
+                                        (when proceed
+                                          (unless (and (not (file-symlink-p tgt)) (file-directory-p tgt))
+                                            (make-directory tgt t))
+                                          (dolist (child (directory-files s t directory-files-no-dot-files-regexp))
+                                            (push (cons child
+                                                        (expand-file-name
+                                                         (file-name-nondirectory (directory-file-name child))
+                                                         tgt))
+                                                  pending))))
                                     (let* ((exists (or (file-exists-p tgt) (file-symlink-p tgt)))
+                                           (s-attr (and exists (eq policy 'update)
+                                                        (not (file-symlink-p s)) (not (file-symlink-p tgt))
+                                                        (file-attributes s)))
+                                           (t-attr (and s-attr (file-attributes tgt)))
+                                           (s-mtime (and s-attr (file-attribute-modification-time s-attr)))
+                                           (t-mtime (and t-attr (file-attribute-modification-time t-attr)))
+                                           ;; M-R4: match rsync -u (equal mtime + different size copies)
+                                           (same-mtime-diff-size
+                                            (and s-mtime t-mtime
+                                                 (not (time-less-p s-mtime t-mtime))
+                                                 (not (time-less-p t-mtime s-mtime))
+                                                 (not (equal (file-attribute-size s-attr)
+                                                             (file-attribute-size t-attr)))))
                                            (skip-p (or (and (eq policy 'skip) exists)
                                                        (and (eq policy 'update) exists
-                                                            (not (file-newer-than-file-p s tgt))))))
+                                                            (not (file-newer-than-file-p s tgt))
+                                                            (not same-mtime-diff-size)))))
                                       (unless skip-p
                                         (when (and (eq policy 'backup) exists)
                                           (rename-file tgt
@@ -1229,9 +1297,10 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                          "rsync"))
          (inner-args (list remote-rsync "-a" "--partial" "--human-readable" "--progress"))
          (policy (dtq-job-conflict-policy job))
+         (append-verify (and dtq-rsync-use-append-verify (not (eq policy 'backup))))
          (tunnel-port nil)
          (extra-outer nil))
-    (if dtq-rsync-use-append-verify
+    (if append-verify
         (setq inner-args (append inner-args '("--append-verify")))
       (setq inner-args (append inner-args '("--partial-dir=.rsync-partial"))))
     (when (and (dtq--should-compress-p job) (not (eq stage 'same-host)))
@@ -1247,7 +1316,7 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                                                            (format-time-string "%Y%m%d%H%M%S%N")))))))
     (when (or (dtq-job-verify-checksum job)
               (eq policy 'backup)
-              (and (eq policy 'overwrite) (not dtq-rsync-use-append-verify)))
+              (and (eq policy 'overwrite) (not append-verify)))
       (setq inner-args (append inner-args '("-c"))))
     (pcase stage
       ('same-host
@@ -1306,9 +1375,9 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
            (dest-operand
             (pcase stage
               ('same-host dest-local)
-              ('direct (format "%s:%s"
-                               (dtq--format-ssh-hop d-vec nil t)
-                               (dtq--posix-quote dest-local)))
+              ;; M-R1: dest-local for direct/tunnel is guaranteed unquoted-safe by classify-backend,
+              ;; so both GNU rsync 3.2.4+ (secluded-args) and openrsync interpret it identically.
+              ('direct (format "%s:%s" (dtq--format-ssh-hop d-vec nil t) dest-local))
               ('tunnel (let ((user-b (tramp-file-name-user d-vec)))
                          (when (and user-b (not (string-empty-p user-b))
                                     (not (dtq--valid-token-p user-b)))
@@ -1317,7 +1386,7 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                                  (if (and user-b (not (string-empty-p user-b)))
                                      (concat user-b "@")
                                    "")
-                                 (dtq--posix-quote dest-local))))))
+                                 dest-local)))))
            (remote-cmdline
             (mapconcat #'dtq--posix-quote
                        (append inner-args '("--") src-locals (list dest-operand))
@@ -1340,7 +1409,19 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
 ;;; Progress Parsing & Error Classification
 
 (defun dtq--parse-progress-line (job line)
-  "Update JOB progress and trash records from a single complete output LINE."
+  "Update JOB progress, error class, and trash records from output LINE."
+  ;; M-R7: track error class incrementally so long trailing usage text cannot hide it.
+  (when (and (eq (dtq-job-backend job) 'rsync-remote) (stringp line))
+    (cond
+     ((string-match-p
+       "No space left on device\\|Disk quota exceeded\\|Read-only file system"
+       line)
+      (setf (dtq-job-error-class job) 'filesystem))
+     ((and (not (eq (dtq-job-error-class job) 'filesystem))
+           (string-match-p
+            "command not found\\|unrecognized option\\|unknown option"
+            line))
+      (setf (dtq-job-error-class job) 'unsupported))))
   ;; The worker restores in order.  Retry only the unacknowledged suffix.
   (when (and (eq (dtq-job-backend job) 'tramp-worker)
              (eq (dtq-job-op job) 'undo)
@@ -1544,6 +1625,22 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                         (dtq--launch-probe job cmd env))))))
           (dtq--launch-probe job cmd (dtq--probe-environment job)))))))
 
+(defun dtq--apply-pending-promotion (job)
+  "Apply deferred fast-path promotion to idle JOB when ready."
+  (when (and (dtq-job-pending-promotion job)
+             (not (dtq--active-p job))
+             (eq (dtq-job-backend job) 'tramp-worker)
+             (dtq--probe-route-valid-p job))
+    (setf (dtq-job-pending-promotion job) nil
+          (dtq-job-backend job) (dtq-job-preferred-backend job))
+    (when (eq (dtq-job-backend job) 'rsync-remote)
+      (setf (dtq-job-remote-stage job)
+            (if (dtq--same-ssh-account-p (car (dtq-job-sources job)) (dtq-job-dest job))
+                'same-host
+              'direct)))
+    (dtq-save-state)
+    t))
+
 (defun dtq--launch-probe (job cmd environment)
   "Run optional connectivity probe CMD for JOB in ENVIRONMENT."
   (let ((process-environment environment))
@@ -1556,13 +1653,11 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                        (when (and (eq (process-status p) 'exit)
                                   (zerop (process-exit-status p))
                                   (eq (dtq-job-backend job) 'tramp-worker))
-                         (setf (dtq-job-backend job) (dtq-job-preferred-backend job))
-                         (when (eq (dtq-job-backend job) 'rsync-remote)
-                           (setf (dtq-job-remote-stage job)
-                                 (if (dtq--same-ssh-account-p (car (dtq-job-sources job)) (dtq-job-dest job))
-                                     'same-host
-                                   'direct)))
-                         (dtq-save-state))))))
+                         ;; M-R5: never mutate backend while tramp-worker is active.
+                         (if (dtq--active-p job)
+                             (setf (dtq-job-pending-promotion job) t)
+                           (setf (dtq-job-pending-promotion job) t)
+                           (dtq--apply-pending-promotion job)))))))
           (run-at-time 6 nil (lambda () (when (process-live-p proc) (delete-process proc)))))
       (error (message "[DTQ] Probe launch: %s" (error-message-string err))))))
 
@@ -1641,12 +1736,20 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                dtq--jobs))
 
 (defun dtq--endpoints-available-p (job)
-  "Return non-nil if every scheduling endpoint of JOB is unblocked and below cap."
-  (let ((eps (dtq--job-endpoints job)))
-    (cl-every (lambda (ep)
-                (and (not (dtq--machine-auth-blocked-p ep))
-                     (< (dtq--running-count ep) (dtq--machine-limit ep))))
-              eps)))
+  "Return non-nil if JOB's machine-key and endpoints are unblocked and below cap."
+  (let* ((mkey (dtq-job-machine-key job))
+         (eps (dtq--job-endpoints job))
+         (has-composite (and (stringp mkey)
+                             (string-match-p "<->" mkey)
+                             (assoc mkey dtq-machine-concurrency-alist))))
+    (and (if has-composite
+             (and (not (dtq--machine-auth-blocked-p mkey))
+                  (< (dtq--running-count mkey) (dtq--machine-limit mkey)))
+           t)
+         (cl-every (lambda (ep)
+                     (and (not (dtq--machine-auth-blocked-p ep))
+                          (< (dtq--running-count ep) (dtq--machine-limit ep))))
+                   eps))))
 
 (defun dtq--advance-remote-fallback (job reason &optional skip-tunnel)
   "Advance `rsync-remote' JOB to `tunnel' or demote to `tramp-worker'.
@@ -1678,6 +1781,8 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
                  (< (dtq--running-count) dtq-max-concurrent-global))
         (when (and (dtq--endpoints-available-p job)
                    (not (dtq--busy-path-p job)))
+          ;; Apply any deferred fast-path promotion before reserving the slot.
+          (dtq--apply-pending-promotion job)
           ;; Reserve the slot before credential lookup can dispatch sentinels.
           (setf (dtq-job-state job) 'running
                 (dtq-job-attempted job) t)
@@ -1833,17 +1938,20 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
           (format "Check partial results before retry (exit %d): %s" exit-code err-text)))
    ;; Remote-to-remote SSH rsync failure -> classify and cascade direct -> tunnel -> tramp-worker
    ((eq (dtq-job-backend job) 'rsync-remote)
-    (let ((err (string-trim (or err-text ""))))
+    (let ((err (string-trim (or err-text "")))
+          (eclass (dtq-job-error-class job)))
       (cond
        ;; Fatal destination filesystem errors should stop rather than cascade blindly.
-       ((string-match-p
-         "No space left on device\\|Disk quota exceeded\\|Read-only file system"
-         err)
+       ((or (eq eclass 'filesystem)
+            (string-match-p
+             "No space left on device\\|Disk quota exceeded\\|Read-only file system"
+             err))
         (setf (dtq-job-state job) 'failed
               (dtq-job-last-error job)
               (format "Destination filesystem error (exit %d): %s" exit-code err)))
        ;; Missing remote rsync or unsupported option -> skip tunnel, demote directly to tramp-worker.
-       ((or (= exit-code 127)
+       ((or (eq eclass 'unsupported)
+            (= exit-code 127)
             (string-match-p
              "command not found\\|unrecognized option\\|unknown option"
              err))
@@ -1981,7 +2089,8 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
 (defun dtq--launch-job (job environment)
   "Launch JOB with prepared ENVIRONMENT."
   (setf (dtq-job-trashed-items job) nil
-        (dtq-job-partial-line job) "")
+        (dtq-job-partial-line job) ""
+        (dtq-job-error-class job) nil)
   (let* ((cmd (dtq--build-command job))
          (log-name (format " *dtq-log-%s*" (dtq-job-id job)))
          (log-buf (get-buffer-create log-name))
@@ -2057,6 +2166,7 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
         :backend (dtq-job-backend job)
         :preferred-backend (dtq-job-preferred-backend job)
         :remote-stage (dtq-job-remote-stage job)
+        :dest-is-dir (dtq-job-dest-is-dir job)
         :state (dtq-job-state job)
         :conflict-policy (dtq-job-conflict-policy job)
         :verify-checksum (dtq-job-verify-checksum job)
@@ -2103,6 +2213,8 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
    :preferred-backend (or (plist-get plist :preferred-backend) (plist-get plist :backend) 'rsync)
    :remote-stage (let ((st (plist-get plist :remote-stage)))
                    (when (memq st '(same-host direct tunnel)) st))
+   :dest-is-dir (let ((di (plist-get plist :dest-is-dir)))
+                  (when (memq di '(dir file)) di))
    :state (plist-get plist :state)
    :conflict-policy (plist-get plist :conflict-policy)
    :verify-checksum (plist-get plist :verify-checksum)

@@ -1648,16 +1648,16 @@
       (should (eq 'rsync-remote (dtq-job-backend job)))
       (should (eq 'rsync-remote (dtq-job-preferred-backend job)))
       (should (eq 'direct (dtq-job-remote-stage job))))
-    ;; Same SSH host & user (copy) -> rsync-remote starting at 'same-host
+    ;; Same SSH host & user (copy to dir) -> rsync-remote starting at 'same-host
     (let ((job (dtq--make-job :op 'copy
                               :sources '("/ssh:alice@hostA:/srv/a.tar")
-                              :dest "/ssh:alice@hostA:/srv/b.tar")))
+                              :dest "/ssh:alice@hostA:/srv/backup/")))
       (should (eq 'rsync-remote (dtq-job-backend job)))
       (should (eq 'same-host (dtq-job-remote-stage job))))
     ;; Same SSH host but DIFFERENT user -> 'direct, NOT 'same-host
     (let ((job (dtq--make-job :op 'copy
                               :sources '("/ssh:alice@hostA:/srv/a.tar")
-                              :dest "/ssh:bob@hostA:/srv/b.tar")))
+                              :dest "/ssh:bob@hostA:/srv/backup/")))
       (should (eq 'rsync-remote (dtq-job-backend job)))
       (should (eq 'direct (dtq-job-remote-stage job))))
     ;; Remote-to-remote SSH move stays on tramp-worker (avoid destructive partial fallback)
@@ -1757,7 +1757,7 @@
       ;; Same-host failure falls back straight to tramp-worker
       (let ((job (dtq--make-job :op 'copy
                                 :sources '("/ssh:alice@hostA:/srv/a.bin")
-                                :dest "/ssh:alice@hostA:/srv/b.bin")))
+                                :dest "/ssh:alice@hostA:/srv/backup/")))
         (push job dtq--jobs)
         (setf (dtq-job-state job) 'running)
         (dtq--handle-job-exit job 127 "rsync: command not found")
@@ -1779,14 +1779,14 @@
   (dtq-test--with-clean-state
     (let* ((job (dtq--make-job :op 'copy
                                :sources '("/ssh:u@hostA:/x" "/ssh:u@hostA:/y")
-                               :dest "/ssh:b@[2001:db8::1]#2233:/my dir/"))
+                               :dest "/ssh:b@[2001:db8::1]#2233:/backup/"))
            (cmd (dtq--build-command job))
            (remote-cmd (car (last cmd))))
       (should (eq 'rsync-remote (dtq-job-backend job)))
       (should (equal (car cmd) "ssh"))
       (should (string-match-p "/x" remote-cmd))
       (should (string-match-p "/y" remote-cmd))
-      (should (string-match-p "b@\\[2001:db8::1\\]:" remote-cmd)))))
+      (should (string-match-p "b@\\[2001:db8::1\\]:/backup/" remote-cmd)))))
 
 (ert-deftest dtq-posix-quote-roundtrip ()
   "H2: dtq--posix-quote roundtrips spaces, single quotes, empty string, and Unicode via /bin/sh."
@@ -1799,10 +1799,27 @@
       (should (equal out sample)))))
 
 (ert-deftest dtq-remote-destination-path-roundtrip ()
-  "H2: direct and tunnel destination paths survive two-level POSIX shell parsing intact."
+  "H2/M-R1: same-host special paths roundtrip via /bin/sh; direct/tunnel keep unquoted-safe dests."
   (dtq-test--with-clean-state
+    ;; same-host handles spaces, single quotes, and Unicode cleanly via single POSIX shell layer
+    (let* ((dest-path "/my dir/O'Brien/한글/")
+           (job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/my file.bin")
+                               :dest (concat "/ssh:alice@hostA:" dest-path)))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd)))
+           (parsed-dest
+            (with-output-to-string
+              (with-current-buffer standard-output
+                (should (zerop (call-process "/bin/sh" nil t nil
+                                             "-c"
+                                             (format "set -- %s; eval \"printf '%%s' \\\"\\${$#}\\\"\"" remote-cmd))))))))
+      (should (eq 'rsync-remote (dtq-job-backend job)))
+      (should (eq 'same-host (dtq-job-remote-stage job)))
+      (should (equal parsed-dest dest-path)))
+    ;; direct & tunnel pass unquoted-safe destination paths cleanly (identical on GNU rsync 3.2.4+ & openrsync)
     (dolist (stage '(direct tunnel))
-      (let* ((dest-path "/my dir/O'Brien/한글/")
+      (let* ((dest-path "/backup/data_2026/")
              (job (dtq--make-job :op 'copy
                                  :sources '("/ssh:alice@hostA:/srv/a.bin")
                                  :dest (concat "/ssh:bob@hostB#2200:" dest-path))))
@@ -1810,23 +1827,13 @@
         (cl-letf (((symbol-function 'dtq--pick-tunnel-port) (lambda () 45123)))
           (let* ((cmd (dtq--build-command job))
                  (remote-cmd (car (last cmd)))
-                 ;; Level 1: hostA's /bin/sh extracts the last rsync operand (host:quoted-path)
                  (host-a-arg
                   (with-output-to-string
                     (with-current-buffer standard-output
                       (should (zerop (call-process "/bin/sh" nil t nil
                                                    "-c"
-                                                   (format "set -- %s; eval \"printf '%%s' \\\"\\${$#}\\\"\"" remote-cmd)))))))
-                 (colon (string-match ":" host-a-arg))
-                 (host-b-raw (and colon (substring host-a-arg (1+ colon))))
-                 ;; Level 2: hostB's /bin/sh parses the path after ':'
-                 (host-b-path
-                  (with-output-to-string
-                    (with-current-buffer standard-output
-                      (should (zerop (call-process "/bin/sh" nil t nil
-                                                   "-c" (concat "printf '%s' " host-b-raw))))))))
-            (should colon)
-            (should (equal host-b-path dest-path))))))))
+                                                   (format "set -- %s; eval \"printf '%%s' \\\"\\${$#}\\\"\"" remote-cmd))))))))
+            (should (string-suffix-p (concat ":" dest-path) host-a-arg))))))))
 
 (ert-deftest dtq-remote-directory-trailing-slash-equivalence ()
   "H3: rsync-remote strips trailing slash from non-root source dirs to match tramp-worker."
@@ -1988,6 +1995,194 @@
                (remote-cmd (car (last cmd))))
           (should (member "127.0.0.1:45123:[2001:db8::1]:2233" cmd))
           (should (string-match-p "HostKeyAlias=2001:db8::1" remote-cmd)))))))
+
+(ert-deftest dtq-remote-omitted-user-tilde-and-ambiguous-dest-route-to-worker ()
+  "H-R1/H-R3/M-R1/M-R2: Ambiguous account, relative/tilde, non-dir, or special-char direct dests use tramp-worker."
+  (dtq-test--with-clean-state
+    ;; Omitted destination user on hostA->hostB -> tramp-worker (preserve local SSH account)
+    (should (eq 'tramp-worker
+                (dtq-job-backend (dtq--make-job :op 'copy
+                                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                                :dest "/ssh:hostB:/backup/"))))
+    ;; Tilde/relative source or dest -> tramp-worker
+    (should (eq 'tramp-worker
+                (dtq-job-backend (dtq--make-job :op 'copy
+                                                :sources '("/ssh:alice@hostA:~/project/")
+                                                :dest "/ssh:bob@hostB:/backup/"))))
+    ;; Single source to non-trailing-slash dest -> tramp-worker (avoid retry nesting ambiguity)
+    (should (eq 'tramp-worker
+                (dtq-job-backend (dtq--make-job :op 'copy
+                                                :sources '("/ssh:alice@hostA:/data/project/")
+                                                :dest "/ssh:bob@hostB:/backup/renamed"))))
+    ;; Direct hostA->hostB with spaces in dest -> tramp-worker (GNU rsync 3.2.4+ vs openrsync parity)
+    (should (eq 'tramp-worker
+                (dtq-job-backend (dtq--make-job :op 'copy
+                                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                                :dest "/ssh:bob@hostB:/my dir/"))))))
+
+(ert-deftest dtq-remote-backup-disables-append-verify ()
+  "H-R2: Remote rsync backup policy excludes --append-verify even when dtq-rsync-use-append-verify is t."
+  (dtq-test--with-clean-state
+    (let* ((dtq-rsync-use-append-verify t)
+           (job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:bob@hostB:/backup/"
+                               :conflict-policy 'backup))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should-not (string-match-p "--append-verify" remote-cmd))
+      (should (string-match-p "--partial-dir=\\.rsync-partial" remote-cmd))
+      (should (string-match-p " -c " remote-cmd)))))
+
+(ert-deftest dtq-worker-preserves-initial-dest-intent-on-retry ()
+  "H-R3: Copying /data/project/ to non-existent /backup/renamed never nests /backup/renamed/project/ on retry."
+  (dtq-test--with-clean-state
+    (let* ((src-dir (expand-file-name "project/" tmp-dir))
+           (dst-renamed (expand-file-name "renamed" tmp-dir)))
+      (make-directory src-dir t)
+      (write-region "a" nil (expand-file-name "a.txt" src-dir) nil 'silent)
+      (write-region "b" nil (expand-file-name "b.txt" src-dir) nil 'silent)
+      ;; Create job BEFORE dst-renamed exists -> dest-is-dir recorded as 'file
+      (let ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-renamed
+                                :backend 'tramp-worker :conflict-policy 'skip)))
+        (should (eq 'file (dtq-job-dest-is-dir job)))
+        ;; Simulate partial first attempt creating dst-renamed/a.txt
+        (make-directory dst-renamed t)
+        (write-region "a" nil (expand-file-name "a.txt" dst-renamed) nil 'silent)
+        ;; Retry with tramp-worker must write b.txt into dst-renamed/, NOT dst-renamed/project/
+        (let ((cmd (dtq--build-tramp-worker-command job)))
+          (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd)))))
+        (should (file-exists-p (expand-file-name "b.txt" dst-renamed)))
+        (should-not (file-exists-p (expand-file-name "project" dst-renamed)))))))
+
+(ert-deftest dtq-worker-symlink-dir-boundary-and-skip-file-conflict ()
+  "H-R4/M-R3: Worker never merges into symlinked target dirs and skips dir-over-file under skip."
+  (dtq-test--with-clean-state
+    (let* ((src-dir (expand-file-name "srcproj" tmp-dir))
+           (outside (expand-file-name "outside" tmp-dir))
+           (dst-root (expand-file-name "dst/" tmp-dir))
+           (dst-link (expand-file-name "srcproj" dst-root)))
+      (make-directory src-dir t)
+      (make-directory outside t)
+      (make-directory dst-root t)
+      (write-region "secret" nil (expand-file-name "new.txt" src-dir) nil 'silent)
+      ;; Symlink dst/srcproj -> outside
+      (make-symbolic-link outside dst-link)
+      ;; Under skip: symlink is untouched and outside/ receives nothing
+      (let* ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-root
+                                 :backend 'tramp-worker :conflict-policy 'skip))
+             (cmd (dtq--build-tramp-worker-command job)))
+        (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+        (should (file-symlink-p dst-link))
+        (should-not (file-exists-p (expand-file-name "new.txt" outside))))
+      ;; Under backup: symlink is backed up, real dir created, outside/ still untouched
+      (let* ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-root
+                                 :backend 'tramp-worker :conflict-policy 'backup))
+             (cmd (dtq--build-tramp-worker-command job)))
+        (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+        (should-not (file-symlink-p dst-link))
+        (should (file-directory-p dst-link))
+        (should (file-exists-p (expand-file-name "new.txt" dst-link)))
+        (should-not (file-exists-p (expand-file-name "new.txt" outside))))
+      ;; M-R3: regular file at target under skip -> skips cleanly with exit 0
+      (let* ((dst-root2 (expand-file-name "dst2/" tmp-dir))
+             (dst-file (expand-file-name "srcproj" dst-root2)))
+        (make-directory dst-root2 t)
+        (write-region "keep-me" nil dst-file nil 'silent)
+        (let* ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-root2
+                                   :backend 'tramp-worker :conflict-policy 'skip))
+               (cmd (dtq--build-tramp-worker-command job)))
+          (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+          (should (file-regular-p dst-file)))))))
+
+(ert-deftest dtq-worker-blocks-self-recursive-directory-copy ()
+  "H-R5: Worker refuses to copy a directory into itself."
+  (dtq-test--with-clean-state
+    (let* ((src-dir (expand-file-name "selfproj" tmp-dir))
+           (dst-inside (expand-file-name "backup/" src-dir)))
+      (make-directory src-dir t)
+      (write-region "x" nil (expand-file-name "a.txt" src-dir) nil 'silent)
+      (let* ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-inside
+                                 :backend 'tramp-worker :conflict-policy 'overwrite))
+             (cmd (dtq--build-tramp-worker-command job)))
+        (should-not (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))))))
+
+(ert-deftest dtq-worker-update-equal-mtime-different-size ()
+  "M-R4: Worker update policy copies files when mtime is equal but size differs."
+  (dtq-test--with-clean-state
+    (let* ((src (expand-file-name "u.txt" tmp-dir))
+           (dst (expand-file-name "u-dst.txt" tmp-dir))
+           (ts (encode-time 0 0 12 1 1 2025)))
+      (write-region "longer-content" nil src nil 'silent)
+      (write-region "short" nil dst nil 'silent)
+      (set-file-times src ts)
+      (set-file-times dst ts)
+      (let* ((job (dtq--make-job :op 'copy :sources (list src) :dest dst
+                                 :backend 'tramp-worker :conflict-policy 'update))
+             (cmd (dtq--build-tramp-worker-command job)))
+        (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+        (should (equal "longer-content"
+                       (with-temp-buffer (insert-file-contents dst) (buffer-string))))))))
+
+(ert-deftest dtq-async-probe-defers-promotion-while-worker-running ()
+  "M-R5: Async probe success during active tramp-worker defers backend switch until next launch."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/a.bin")
+                              :dest "/ssh:bob@hostB:/backup/")))
+      (setf (dtq-job-backend job) 'tramp-worker
+            (dtq-job-preferred-backend job) 'rsync-remote
+            (dtq-job-fallback-count job) 1
+            (dtq-job-state job) 'running)
+      (let ((captured-sentinel nil))
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest plist)
+                     (setq captured-sentinel (plist-get plist :sentinel))
+                     'fake-probe))
+                  ((symbol-function 'process-status) (lambda (_p) 'exit))
+                  ((symbol-function 'process-exit-status) (lambda (_p) 0)))
+          (dtq--launch-probe job '("true") process-environment)
+          (funcall captured-sentinel 'fake-probe "finished\n")
+          ;; Must NOT mutate backend while tramp-worker is active
+          (should (eq 'tramp-worker (dtq-job-backend job)))
+          (should (dtq-job-pending-promotion job))
+          ;; Once idle, deferred promotion applies cleanly
+          (setf (dtq-job-state job) 'queued)
+          (should (dtq--apply-pending-promotion job))
+          (should (eq 'rsync-remote (dtq-job-backend job)))
+          (should (eq 'direct (dtq-job-remote-stage job)))
+          (should-not (dtq-job-pending-promotion job)))))))
+
+(ert-deftest dtq-composite-machine-key-concurrency-honored ()
+  "M-R6: Explicit composite machine-key limit is honored alongside shared endpoint limits."
+  (dtq-test--with-clean-state
+    (let* ((dtq-machine-concurrency-alist
+            '(("ssh:hostA<->ssh:hostB" . 1) ("ssh:hostA" . 2) ("ssh:hostB" . 2) ("*" . 2)))
+           (j1 (dtq--make-job :op 'copy :sources '("/ssh:a@hostA:/1") :dest "/ssh:b@hostB:/d1/"))
+           (j2 (dtq--make-job :op 'copy :sources '("/ssh:a@hostA:/2") :dest "/ssh:b@hostB:/d2/"))
+           (started nil))
+      (setq dtq--jobs (list j1 j2))
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j) (push (dtq-job-id j) started))))
+        (dtq--schedule)
+        (should (= 1 (length started)))
+        (should (eq 'running (dtq-job-state j1)))
+        (should (eq 'queued (dtq-job-state j2)))))))
+
+(ert-deftest dtq-long-error-output-preserves-error-class ()
+  "M-R7: Early unsupported/filesystem error lines survive >600 chars of trailing usage text."
+  (dtq-test--with-clean-state
+    (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:bob@hostB:/backup/"))
+            (long-tail (make-string 900 ?x)))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        (dtq--ingest-output job (concat "rsync: unrecognized option `--foo'\n" long-tail "\n") t)
+        (dtq--handle-job-exit job 1 (substring long-tail 0 600))
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (eq 'queued (dtq-job-state job)))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
