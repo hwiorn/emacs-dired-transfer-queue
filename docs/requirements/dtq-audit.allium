@@ -1,0 +1,16 @@
+rule SafeTransfer {
+  when: transfer requested
+  ensures: unsupported routes fail closed or use a compatible worker
+}
+rule SafeTrash {
+  when: trash or undo requested
+  ensures: no unconfirmed permanent deletion or overwrite
+}
+rule SafeRecovery {
+  when: process ownership uncertain or state invalid
+  ensures: no automatic destructive replay
+}
+rule SafeScheduling {
+  when: jobs compete or fail to start
+  ensures: no duplicate launch or abandoned running slot
+}
