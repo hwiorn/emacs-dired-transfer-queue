@@ -584,18 +584,35 @@ moves, remote moves, and all copies are queued."
                          cand))))
                  candidates)))))
 
+(defun dtq--helper-status (command &optional input)
+  "Run COMMAND with INPUT, collecting stdout here while yielding to other threads."
+  (let ((stderr (generate-new-buffer " *dtq-helper-errors*"))
+        proc)
+    (unwind-protect
+        (progn
+          (setq proc (make-process :name "dtq-helper" :command command
+                                   :buffer (current-buffer) :stderr stderr
+                                   :connection-type 'pipe :sentinel #'ignore :noquery t))
+          (when input (process-send-string proc input))
+          (when (process-live-p proc) (process-send-eof proc))
+          (while (process-live-p proc) (accept-process-output proc 0.1))
+          (while (accept-process-output proc 0))
+          (process-exit-status proc))
+      (when (and proc (process-live-p proc)) (delete-process proc))
+      (kill-buffer stderr))))
+
 (defun dtq--read-pass-secret (entry)
   "Read first-line secret for ENTRY via `gopass' first, falling back to `pass'."
   (when (dtq--valid-pass-entry-p entry)
     (let ((out nil))
       (when (executable-find "gopass")
         (with-temp-buffer
-          (when (zerop (or (ignore-errors (call-process "gopass" nil (list t nil) nil "show" "-o" "--" entry)) 1))
+          (when (zerop (or (ignore-errors (dtq--helper-status (list "gopass" "show" "-o" "--" entry))) 1))
             (let ((s (string-trim-right (buffer-string) "\r?\n")))
               (unless (string-empty-p s) (setq out s))))))
       (when (and (null out) (executable-find "pass"))
         (with-temp-buffer
-          (when (zerop (or (ignore-errors (call-process "pass" nil (list t nil) nil "show" "--" entry)) 1))
+          (when (zerop (or (ignore-errors (dtq--helper-status (list "pass" "show" "--" entry))) 1))
             (let ((line (car (split-string (buffer-string) "\r?\n" t))))
               (when (and line (not (string-empty-p line))) (setq out line))))))
       out)))
@@ -615,12 +632,12 @@ moves, remote moves, and all copies are queued."
     (let ((out nil))
       (when (executable-find "gopass")
         (with-temp-buffer
-          (when (zerop (or (ignore-errors (call-process "gopass" nil (list t nil) nil "show" "-n" "--" entry)) 1))
+          (when (zerop (or (ignore-errors (dtq--helper-status (list "gopass" "show" "-n" "--" entry))) 1))
             (let ((s (buffer-string)))
               (unless (string-empty-p (string-trim s)) (setq out s))))))
       (when (and (null out) (executable-find "pass"))
         (with-temp-buffer
-          (when (zerop (or (ignore-errors (call-process "pass" nil (list t nil) nil "show" "--" entry)) 1))
+          (when (zerop (or (ignore-errors (dtq--helper-status (list "pass" "show" "--" entry))) 1))
             (let ((s (buffer-string)))
               (unless (string-empty-p (string-trim s)) (setq out s))))))
       out)))
@@ -630,9 +647,7 @@ moves, remote moves, and all copies are queued."
   (unless (and (stringp plain) (executable-find dtq-rclone-program))
     (error "Cannot obscure rclone secret: `rclone' executable not found"))
   (with-temp-buffer
-    (insert plain)
-    (if (zerop (call-process-region (point-min) (point-max)
-                                    dtq-rclone-program t (list t nil) nil "obscure" "-"))
+    (if (zerop (dtq--helper-status (list dtq-rclone-program "obscure" "-") plain))
         (string-trim (buffer-string))
       (error "Failed to obscure rclone secret via `rclone obscure'"))))
 
@@ -1256,24 +1271,36 @@ never appear in `ps' argv or hit ARG_MAX."
                    (when (and vec (executable-find dtq-rclone-program)
                               (dtq--valid-token-p (tramp-file-name-host vec)))
                      (list dtq-rclone-program "lsd" "--max-depth" "1" "--contimeout" "5s"
-                           "--" (format "%s:" (tramp-file-name-host vec)))))))
-           (process-environment (dtq--probe-environment job)))
+                           "--" (format "%s:" (tramp-file-name-host vec))))))))
       (when cmd
-        (ignore-errors
-          (let ((proc (make-process
-                       :name (format "dtq-probe-%s" (dtq-job-id job))
-                       :buffer nil
-                       :command cmd
-                       :connection-type 'pipe
-                       :noquery t
-                       :sentinel
-                       (lambda (p _ev)
-                         (when (and (memq (process-status p) '(exit signal))
-                                    (zerop (process-exit-status p))
-                                    (eq (dtq-job-backend job) 'tramp-worker))
-                           (setf (dtq-job-backend job) (dtq-job-preferred-backend job))
-                           (dtq-save-state))))))
-            (run-at-time 6 nil (lambda (p) (when (process-live-p p) (ignore-errors (delete-process p)))) proc)))))))
+        (if (eq (dtq-job-preferred-backend job) 'rclone)
+            (let ((probe (copy-dtq-job job)))
+              (setf (dtq-job-backend probe) 'rclone)
+              (dtq--prepare-rclone
+               probe
+               (lambda (env err)
+                 (cond (err (message "[DTQ] Probe setup: %s" (error-message-string err)))
+                       ((and (memq job dtq--jobs) (eq (dtq-job-state job) 'running)
+                             (eq (dtq-job-backend job) 'tramp-worker))
+                        (dtq--launch-probe job cmd env))))))
+          (dtq--launch-probe job cmd (dtq--probe-environment job)))))))
+
+(defun dtq--launch-probe (job cmd environment)
+  "Run optional connectivity probe CMD for JOB in ENVIRONMENT."
+  (let ((process-environment environment))
+    (condition-case err
+        (let ((proc (make-process
+                     :name (format "dtq-probe-%s" (dtq-job-id job))
+                     :buffer nil :command cmd :connection-type 'pipe :noquery t
+                     :sentinel
+                     (lambda (p _ev)
+                       (when (and (eq (process-status p) 'exit)
+                                  (zerop (process-exit-status p))
+                                  (eq (dtq-job-backend job) 'tramp-worker))
+                         (setf (dtq-job-backend job) (dtq-job-preferred-backend job))
+                         (dtq-save-state))))))
+          (run-at-time 6 nil (lambda () (when (process-live-p proc) (delete-process proc)))))
+      (error (message "[DTQ] Probe launch: %s" (error-message-string err))))))
 
 ;;; Per-Machine Concurrency Scheduler
 
@@ -1411,15 +1438,11 @@ never appear in `ps' argv or hit ARG_MAX."
           (cl-pushnew (dtq--normalize-dir-key d) dirs :test #'equal))))
     (when-let* ((dst (dtq-job-dest job)))
       (when (stringp dst)
-        (let ((d (cond
-                  ((directory-name-p dst) dst)
-                  ((and (not (dtq--tramp-p dst)) (file-directory-p dst)) dst)
-                  (t (file-name-directory (directory-file-name dst))))))
-          (when d
-            (cl-pushnew (dtq--normalize-dir-key d) dirs :test #'equal))
-          ;; Also include dst itself for TRAMP dirs without trailing slash
-          (when (dtq--tramp-p dst)
-            (cl-pushnew (dtq--normalize-dir-key dst) dirs :test #'equal)))))
+        ;; Even a local-looking mount can stall the process sentinel.
+        (cl-pushnew (dtq--normalize-dir-key dst) dirs :test #'equal)
+        (unless (directory-name-p dst)
+          (when-let* ((parent (file-name-directory dst)))
+            (cl-pushnew (dtq--normalize-dir-key parent) dirs :test #'equal)))))
     (delq nil dirs)))
 
 (defun dtq--flush-pending-reverts ()
@@ -1437,11 +1460,14 @@ never appear in `ps' argv or hit ARG_MAX."
                      (key (dtq--normalize-dir-key default-directory)))
                 (when (and (member key dirs)
                            (or (not remote) dtq-auto-revert-remote-dired))
-                  (if remote
-                      ;; Yield immediately if user starts typing during remote TRAMP refresh
-                      (when (eq (while-no-input (ignore-errors (revert-buffer nil t t)) nil) t)
-                        (cl-pushnew key deferred :test #'equal))
-                    (ignore-errors (revert-buffer nil t t)))))))))
+                  (when (eq (while-no-input
+                              (condition-case err
+                                  (revert-buffer nil t t)
+                                (error (message "[DTQ] Revert %s: %s" key
+                                                (error-message-string err))))
+                              nil)
+                            t)
+                    (cl-pushnew key deferred :test #'equal))))))))
       (when deferred
         (dolist (d deferred)
           (cl-pushnew d dtq--pending-revert-dirs :test #'equal))
@@ -1565,8 +1591,46 @@ never appear in `ps' argv or hit ARG_MAX."
       (when (> (buffer-size) dtq-log-max-bytes)
         (delete-region (point-min) (- (point-max) (/ dtq-log-max-bytes 2)))))))
 
+(defun dtq--prepare-rclone (job callback)
+  "Prepare JOB off the command loop; call CALLBACK with environment and error."
+  (let ((base-env process-environment)
+        (program dtq-rclone-program)
+        (prefix dtq-rclone-pass-prefix)
+        (entry dtq-rclone-config-pass-entry))
+    (make-thread
+     (lambda ()
+       (let* ((default-directory temporary-file-directory)
+              (process-environment base-env)
+              (dtq-rclone-program program)
+              (dtq-rclone-pass-prefix prefix)
+              (dtq-rclone-config-pass-entry entry)
+              (result (condition-case err
+                          (cons t (dtq--process-environment-for-job job))
+                        ((error quit) (cons nil err)))))
+         (run-at-time 0 nil callback (and (car result) (cdr result))
+                      (unless (car result) (cdr result)))))
+     "dtq-rclone-setup")))
+
 (defun dtq--start-job (job)
-  "Launch the subprocess for JOB."
+  "Prepare the subprocess environment for JOB."
+  (if (eq (dtq-job-backend job) 'rclone)
+      (dtq--prepare-rclone
+       job
+       (lambda (env failure)
+         (when (and (memq job dtq--jobs) (eq (dtq-job-state job) 'running)
+                    (not (dtq-job-process job)))
+           (condition-case err
+               (if failure (signal (car failure) (cdr failure))
+                 (dtq--launch-job job env))
+             ((error quit)
+              (setf (dtq-job-state job) 'failed
+                    (dtq-job-last-error job) (error-message-string err))
+              (dtq-save-state)
+              (dtq--schedule))))))
+    (dtq--launch-job job (dtq--process-environment-for-job job))))
+
+(defun dtq--launch-job (job environment)
+  "Launch JOB with prepared ENVIRONMENT."
   (setf (dtq-job-trashed-items job) nil
         (dtq-job-partial-line job) "")
   (let* ((cmd (dtq--build-command job))
@@ -1574,7 +1638,7 @@ never appear in `ps' argv or hit ARG_MAX."
          (log-buf (get-buffer-create log-name))
          ;; The visible log also contains commands and previous attempts.
          (attempt-tail "")
-         (process-environment (dtq--process-environment-for-job job)))
+         (process-environment environment))
     ;; Credential helpers can yield to timers and interactive cancellation.
     (unless (and (eq (dtq-job-state job) 'running)
                  (not (dtq-job-process job)))
@@ -2275,8 +2339,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
         (dtq--kill-job-log job)
         (setq dtq--jobs (delq job dtq--jobs))
         (dtq-save-state)
-        (dtq--update-mode-line)
-        (dtq--refresh-ui))
+        (dtq--schedule))
     (user-error "No transfer job at point")))
 
 (defun dtq-ui-clear-finished ()

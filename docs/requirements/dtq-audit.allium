@@ -17,3 +17,9 @@ rule SafeScheduling {
   when: jobs compete or fail to start
   ensures: no duplicate launch or abandoned running slot
 }
+rule ResponsiveQueue {
+  when: transfer completes or an authentication barrier changes
+  ensures: directory collection avoids filesystem probes and idle refresh yields to input
+  ensures: removing a blocked job schedules eligible siblings
+  ensures: reauthentication does not wait for external credential helpers in the UI
+}
