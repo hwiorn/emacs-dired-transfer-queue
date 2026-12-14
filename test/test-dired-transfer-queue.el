@@ -1639,5 +1639,140 @@
               (should (dired-goto-file file)))
           (kill-buffer buf))))))
 
+(ert-deftest dtq-classifies-remote-to-remote-ssh-copy-and-move ()
+  (dtq-test--with-clean-state
+    ;; Different SSH hosts (copy) -> rsync-remote starting at 'direct
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/data.tar")
+                              :dest "/ssh:bob@hostB:/backup/")))
+      (should (eq 'rsync-remote (dtq-job-backend job)))
+      (should (eq 'rsync-remote (dtq-job-preferred-backend job)))
+      (should (eq 'direct (dtq-job-remote-stage job))))
+    ;; Same SSH host & user (copy) -> rsync-remote starting at 'same-host
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/a.tar")
+                              :dest "/ssh:alice@hostA:/srv/b.tar")))
+      (should (eq 'rsync-remote (dtq-job-backend job)))
+      (should (eq 'same-host (dtq-job-remote-stage job))))
+    ;; Same SSH host but DIFFERENT user -> 'direct, NOT 'same-host
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/a.tar")
+                              :dest "/ssh:bob@hostA:/srv/b.tar")))
+      (should (eq 'rsync-remote (dtq-job-backend job)))
+      (should (eq 'direct (dtq-job-remote-stage job))))
+    ;; Remote-to-remote SSH move stays on tramp-worker (avoid destructive partial fallback)
+    (let ((job (dtq--make-job :op 'move
+                              :sources '("/ssh:alice@hostA:/srv/a.tar")
+                              :dest "/ssh:bob@hostB:/backup/")))
+      (should (eq 'tramp-worker (dtq-job-backend job))))
+    ;; Opt-out defcustom disables rsync-remote
+    (let ((dtq-enable-remote-to-remote-rsync nil))
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.tar")
+                                :dest "/ssh:bob@hostB:/backup/")))
+        (should (eq 'tramp-worker (dtq-job-backend job)))))))
+
+(ert-deftest dtq-builds-remote-to-remote-rsync-commands ()
+  (dtq-test--with-clean-state
+    ;; 1. Same-host remote rsync (no -A, no -z)
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/my file.bin")
+                               :dest "/ssh:alice@hostA:/mnt/vol2/"))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should (equal (car cmd) "ssh"))
+      (should-not (member "-A" cmd))
+      (should (member "alice@hostA" cmd))
+      (should (string-match-p "rsync" remote-cmd))
+      (should-not (string-match-p " -z " remote-cmd))
+      (should (string-match-p "/srv/my\\\\ file\\.bin\\|'/srv/my file.bin'" remote-cmd)))
+    ;; 2. Direct hostA -> hostB with -A, BatchMode=yes, compression
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA#2222:/srv/a.bin")
+                               :dest "/ssh:bob@hostB#2200:/backup/"))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should (equal (car cmd) "ssh"))
+      (should (member "-A" cmd))
+      (should (member "-p" cmd))
+      (should (member "2222" cmd))
+      (should (member "alice@hostA" cmd))
+      (should (string-match-p "-z" remote-cmd))
+      (should (string-match-p "BatchMode=yes" remote-cmd))
+      (should (string-match-p "StrictHostKeyChecking=accept-new" remote-cmd))
+      (should (string-match-p "-p 2200" remote-cmd))
+      (should (string-match-p "bob@hostB:/backup/" remote-cmd)))
+    ;; 3. Tunnel fallback hostA -> hostB with -R 127.0.0.1:<port>:hostB:2200 & HostKeyAlias
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:bob@hostB#2200:/backup/")))
+      (setf (dtq-job-remote-stage job) 'tunnel)
+      (cl-letf (((symbol-function 'dtq--pick-tunnel-port) (lambda () 45123)))
+        (let* ((cmd (dtq--build-command job))
+               (remote-cmd (car (last cmd))))
+          (should (member "-A" cmd))
+          (should (member "ExitOnForwardFailure=yes" cmd))
+          (should (member "-R" cmd))
+          (should (member "127.0.0.1:45123:hostB:2200" cmd))
+          (should (string-match-p "-p 45123" remote-cmd))
+          (should (string-match-p "HostKeyAlias=hostB" remote-cmd))
+          (should (string-match-p "bob@127\\.0\\.0\\.1:/backup/" remote-cmd)))))))
+
+(ert-deftest dtq-remote-to-remote-cascades-direct-tunnel-tramp-worker ()
+  (dtq-test--with-clean-state
+    (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:bob@hostB:/backup/")))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        ;; Step 1: direct fails -> advances to tunnel & re-queues
+        (dtq--handle-job-exit job 255 "ssh: connect to host hostB port 22: Connection timed out")
+        (should (eq 'rsync-remote (dtq-job-backend job)))
+        (should (eq 'tunnel (dtq-job-remote-stage job)))
+        (should (eq 'queued (dtq-job-state job)))
+        ;; Step 2: tunnel fails -> demotes to tramp-worker & re-queues
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 127 "bash: rsync: command not found")
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (eq 'queued (dtq-job-state job)))
+        ;; Step 3: if tramp-worker fails with non-network error -> fails normally (no loop)
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 1 "Permission denied")
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (memq (dtq-job-state job) '(failed auth-required)))))))
+
+(ert-deftest dtq-remote-to-remote-multihop-dest-and-same-host-fallback-directly ()
+  (dtq-test--with-clean-state
+    (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
+      ;; Multi-hop destination skips tunnel and falls back straight to tramp-worker
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:jump|ssh:bob@hostB:/backup/")))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 255 "Connection refused")
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (eq 'queued (dtq-job-state job))))
+      ;; Same-host failure falls back straight to tramp-worker
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:alice@hostA:/srv/b.bin")))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 127 "rsync: command not found")
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (eq 'queued (dtq-job-state job)))))))
+
+(ert-deftest dtq-persists-remote-stage-across-serialization ()
+  (dtq-test--with-clean-state
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:bob@hostB:/backup/"))
+           (_ (setf (dtq-job-remote-stage job) 'tunnel))
+           (restored (dtq--deserialize-job (dtq--serialize-job job))))
+      (should (eq 'rsync-remote (dtq-job-backend restored)))
+      (should (eq 'tunnel (dtq-job-remote-stage restored))))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

@@ -156,6 +156,18 @@ safely replaces modified files."
   :type 'integer
   :group 'dired-transfer-queue)
 
+(defcustom dtq-enable-remote-to-remote-rsync t
+  "When non-nil, attempt direct/tunneled remote-to-remote SSH rsync for copies.
+Falls back automatically to `tramp-worker' if remote rsync fails."
+  :type 'boolean
+  :group 'dired-transfer-queue)
+
+(defcustom dtq-rsync-remote-allow-tunnel t
+  "When non-nil, retry failed direct hostA->hostB rsync via SSH reverse tunnel.
+Only applies when the destination is a single-hop SSH host."
+  :type 'boolean
+  :group 'dired-transfer-queue)
+
 (defcustom dtq-auto-resume-on-startup nil
   "When non-nil, automatically requeue pending copies only on startup."
   :type 'boolean
@@ -179,8 +191,9 @@ safely replaces modified files."
   (sources nil :type list)                 ; list of file/dir paths
   (dest nil :type (or null string))        ; destination path
   (machine-key "local" :type string)       ; scheduling key per machine
-  (backend 'rsync :type symbol)            ; 'rsync | 'rclone | 'container | 'tramp-worker
+  (backend 'rsync :type symbol)            ; 'rsync | 'rsync-remote | 'rclone | 'container | 'tramp-worker
   (preferred-backend 'rsync :type symbol)  ; original fast backend for promotion
+  (remote-stage nil :type symbol)          ; nil | 'same-host | 'direct | 'tunnel
   (state 'queued :type symbol)             ; 'queued | 'running | 'paused | 'auth-required | 'resumable | 'done | 'failed | 'cancelled
   (conflict-policy 'overwrite :type symbol)
   (verify-checksum nil :type boolean)
@@ -383,6 +396,17 @@ moves, remote moves, and all copies are queued."
 
 ;;; 3-Tier Router & Compression Policy
 
+(defun dtq--same-ssh-account-p (src dest)
+  "Return non-nil if SRC and DEST are on the same SSH host, port, hop, and user."
+  (let ((s-vec (dtq--dissect src))
+        (d-vec (dtq--dissect dest)))
+    (and s-vec d-vec
+         (dtq--same-machine-p src dest)
+         (equal (tramp-file-name-user s-vec) (tramp-file-name-user d-vec))
+         (let ((s-hops (dtq--compute-hops s-vec)))
+           (and s-hops
+                (cl-every #'dtq--ssh-method-p (mapcar #'tramp-file-name-method s-hops)))))))
+
 (defun dtq--classify-backend (sources dest &optional op)
   "Choose the initial transfer backend symbol for SOURCES -> DEST and OP."
   (if (memq op '(trash delete undo))
@@ -417,14 +441,24 @@ moves, remote moves, and all copies are queued."
        ;; Local to local -> rsync (resumable, progress, checksum skip)
        ((and (null s-vec) (null d-vec))
         'rsync)
-       ;; Both remote -> check if rclone-to-rclone, else tramp-worker
+       ;; Both remote -> rclone-to-rclone, SSH-to-SSH copy (rsync-remote), else tramp-worker
        ((and s-vec d-vec)
-        (if (and (dtq--rclone-method-p (tramp-file-name-method s-vec))
+        (let ((s-hops (dtq--compute-hops s-vec))
+              (d-hops (dtq--compute-hops d-vec)))
+          (cond
+           ((and (dtq--rclone-method-p (tramp-file-name-method s-vec))
                  (dtq--rclone-method-p (tramp-file-name-method d-vec))
-                 (= 1 (length (dtq--compute-hops s-vec)))
-                 (= 1 (length (dtq--compute-hops d-vec))))
-            'rclone
-          'tramp-worker))
+                 (= 1 (length s-hops))
+                 (= 1 (length d-hops)))
+            'rclone)
+           ((and dtq-enable-remote-to-remote-rsync
+                 (memq op '(nil copy))
+                 s-hops d-hops
+                 (cl-every #'dtq--ssh-method-p (mapcar #'tramp-file-name-method s-hops))
+                 (cl-every #'dtq--ssh-method-p (mapcar #'tramp-file-name-method d-hops)))
+            'rsync-remote)
+           (t
+            'tramp-worker))))
        ;; Single remote side (upload or download)
        (remote-vec
         (let* ((hops (dtq--compute-hops remote-vec))
@@ -471,6 +505,11 @@ moves, remote moves, and all copies are queued."
                            (or (eq route 'rclone) (eq (plist-get args :preferred-backend) 'rclone))))
          (backend (if worker-only 'tramp-worker route))
          (preferred (if worker-only 'tramp-worker (or (plist-get args :preferred-backend) backend)))
+         (remote-stage (or (plist-get args :remote-stage)
+                           (when (eq backend 'rsync-remote)
+                             (if (dtq--same-ssh-account-p (car sources) dest)
+                                 'same-host
+                               'direct))))
          (mkey (or (plist-get args :machine-key)
                    (dtq--machine-key-for sources dest)))
          (now (float-time)))
@@ -482,6 +521,7 @@ moves, remote moves, and all copies are queued."
      :machine-key mkey
      :backend backend
      :preferred-backend preferred
+     :remote-stage remote-stage
      :state (or (plist-get args :state) 'queued)
      :conflict-policy policy
      :verify-checksum (plist-get args :verify-checksum)
@@ -704,10 +744,12 @@ When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
 
 (defun dtq--process-environment-for-job (job)
   "Build `process-environment' for JOB with SSH_ASKPASS or rclone gopass env."
-  (let* ((remote-vec (or (dtq--dissect (dtq-job-dest job))
-                         (dtq--dissect (car (dtq-job-sources job)))))
+  (let* ((remote-vec (if (eq (dtq-job-backend job) 'rsync-remote)
+                         (dtq--dissect (car (dtq-job-sources job)))
+                       (or (dtq--dissect (dtq-job-dest job))
+                           (dtq--dissect (car (dtq-job-sources job))))))
          ;; ProxyJump children inherit SSH_ASKPASS, including target secrets.
-         (entry (and (eq (dtq-job-backend job) 'rsync)
+         (entry (and (memq (dtq-job-backend job) '(rsync rsync-remote))
                      remote-vec
                      (dtq--ssh-method-p (tramp-file-name-method remote-vec))
                      (= 1 (length (dtq--compute-hops remote-vec)))
@@ -1094,10 +1136,141 @@ never appear in `ps' argv or hit ARG_MAX."
     (setf (dtq-job-worker-script job) script-file)
     (list emacs-bin "-Q" "--batch" "-l" script-file)))
 
+(defun dtq--posix-quote (s)
+  "Quote string S for safe single-word expansion in a remote POSIX shell."
+  (if (and (not (string-empty-p s))
+           (string-match-p "\\`[A-Za-z0-9_./:@%+=,-]+\\'" s))
+      s
+    (concat "'" (replace-regexp-in-string "'" "'\\\\''" s t t) "'")))
+
+(defun dtq--pick-tunnel-port ()
+  "Return an ephemeral TCP port in [40000, 60000) for SSH reverse tunnels."
+  (+ 40000 (random 20000)))
+
+(defun dtq--rsync-remote-tunnel-eligible-p (job)
+  "Return non-nil if JOB can retry via an SSH reverse tunnel."
+  (let* ((src (car (dtq-job-sources job)))
+         (dest (dtq-job-dest job))
+         (d-vec (dtq--dissect dest)))
+    (and dtq-rsync-remote-allow-tunnel
+         d-vec
+         (not (dtq--same-ssh-account-p src dest))
+         (= 1 (length (dtq--compute-hops d-vec))))))
+
+(defun dtq--build-rsync-remote-command (job)
+  "Build outer SSH + remote rsync command argv for remote-to-remote JOB."
+  (dtq--check-fast-route job 'rsync-remote)
+  (let* ((sources (dtq-job-sources job))
+         (dest (dtq-job-dest job))
+         (s-vec (dtq--dissect (car sources)))
+         (d-vec (dtq--dissect dest))
+         (stage (or (dtq-job-remote-stage job)
+                    (if (dtq--same-ssh-account-p (car sources) dest)
+                        'same-host
+                      'direct)))
+         (outer-ssh (dtq--build-ssh-transport-args s-vec))
+         (outer-target (dtq--format-ssh-hop s-vec nil nil))
+         (remote-rsync (if (file-name-absolute-p dtq-rsync-program)
+                           "rsync"
+                         dtq-rsync-program))
+         (inner-args (list remote-rsync "-a" "--partial" "--human-readable" "--progress"))
+         (policy (dtq-job-conflict-policy job))
+         (tunnel-port nil)
+         (extra-outer nil))
+    (if dtq-rsync-use-append-verify
+        (setq inner-args (append inner-args '("--append-verify")))
+      (setq inner-args (append inner-args '("--partial-dir=.rsync-partial"))))
+    (when (and (dtq--should-compress-p job) (not (eq stage 'same-host)))
+      (setq inner-args (append inner-args
+                               (list "-z" (concat "--skip-compress=" dtq-skip-compress-extensions)))))
+    (pcase policy
+      ('update (setq inner-args (append inner-args '("-u"))))
+      ('skip   (setq inner-args (append inner-args '("--ignore-existing"))))
+      ('backup (setq inner-args (append inner-args
+                                        (list "-b" (format "--suffix=.dtq-%s~"
+                                                           (format-time-string "%Y%m%d%H%M%S%N")))))))
+    (when (or (dtq-job-verify-checksum job)
+              (eq policy 'backup)
+              (and (eq policy 'overwrite) (not dtq-rsync-use-append-verify)))
+      (setq inner-args (append inner-args '("-c"))))
+    (pcase stage
+      ('same-host
+       nil)
+      ('direct
+       (setq extra-outer '("-A"))
+       (let* ((inner-ssh (dtq--build-ssh-transport-args d-vec))
+              (inner-ssh-full
+               (append (list (car inner-ssh)
+                             "-o" "BatchMode=yes"
+                             "-o" "StrictHostKeyChecking=accept-new")
+                       (cdr inner-ssh))))
+         (setq inner-args
+               (append inner-args
+                       (list "-e" (mapconcat #'identity inner-ssh-full " "))))))
+      ('tunnel
+       (unless (dtq--rsync-remote-tunnel-eligible-p job)
+         (user-error "Reverse tunnel is only supported for single-hop SSH destinations"))
+       (setq tunnel-port (dtq--pick-tunnel-port))
+       (let* ((host-b (tramp-file-name-host d-vec))
+              (raw-port (tramp-file-name-port d-vec))
+              (port-b (if (and raw-port (not (string-empty-p raw-port)))
+                          raw-port
+                        "22"))
+              (_ (unless (dtq--valid-token-p host-b)
+                   (error "Invalid SSH host token: %S" host-b)))
+              (_ (unless (dtq--valid-port-p port-b)
+                   (error "Invalid SSH port: %S" port-b)))
+              (host-b-fwd (if (string-match-p ":" host-b)
+                              (format "[%s]" host-b)
+                            host-b))
+              (inner-ssh-full
+               (list "ssh"
+                     "-p" (number-to-string tunnel-port)
+                     "-o" "BatchMode=yes"
+                     "-o" "ConnectTimeout=15"
+                     "-o" "StrictHostKeyChecking=accept-new"
+                     "-o" (format "HostKeyAlias=%s" host-b)
+                     "-o" (format "ServerAliveInterval=%d" dtq-ssh-server-alive-interval)
+                     "-o" (format "ServerAliveCountMax=%d" dtq-ssh-server-alive-count-max))))
+         (setq extra-outer
+               (list "-A"
+                     "-o" "ExitOnForwardFailure=yes"
+                     "-R" (format "127.0.0.1:%d:%s:%s" tunnel-port host-b-fwd port-b)))
+         (setq inner-args
+               (append inner-args
+                       (list "-e" (mapconcat #'identity inner-ssh-full " "))))))
+      (_ (user-error "Unknown remote rsync stage: %s" stage)))
+    (let* ((src-locals (mapcar (lambda (p) (tramp-file-name-localname (dtq--dissect p))) sources))
+           (dest-local (tramp-file-name-localname d-vec))
+           (dest-operand
+            (pcase stage
+              ('same-host dest-local)
+              ('direct (format "%s:%s"
+                               (dtq--format-ssh-hop d-vec nil t)
+                               (dtq--posix-quote dest-local)))
+              ('tunnel (let ((user-b (tramp-file-name-user d-vec)))
+                         (when (and user-b (not (string-empty-p user-b))
+                                    (not (dtq--valid-token-p user-b)))
+                           (error "Invalid SSH user token: %S" user-b))
+                         (format "%s127.0.0.1:%s"
+                                 (if (and user-b (not (string-empty-p user-b)))
+                                     (concat user-b "@")
+                                   "")
+                                 (dtq--posix-quote dest-local))))))
+           (remote-cmdline
+            (mapconcat #'dtq--posix-quote
+                       (append inner-args '("--") src-locals (list dest-operand))
+                       " ")))
+      (append (list (car outer-ssh))
+              extra-outer
+              (cdr outer-ssh)
+              (list "--" outer-target remote-cmdline)))))
+
 (defun dtq--build-command (job)
   "Build command argv list for JOB according to its active backend."
   (pcase (dtq-job-backend job)
     ('rsync        (dtq--build-rsync-command job))
+    ('rsync-remote (dtq--build-rsync-remote-command job))
     ('rclone       (dtq--build-rclone-command job))
     ('container    (dtq--build-container-command job))
     ('tramp-worker (dtq--build-tramp-worker-command job))
@@ -1515,6 +1688,27 @@ never appear in `ps' argv or hit ARG_MAX."
     (setf (dtq-job-state job) 'failed
           (dtq-job-last-error job)
           (format "Check partial results before retry (exit %d): %s" exit-code err-text)))
+   ;; Remote-to-remote SSH rsync failure -> cascade direct -> tunnel -> tramp-worker
+   ((eq (dtq-job-backend job) 'rsync-remote)
+    (if (and (eq (dtq-job-remote-stage job) 'direct)
+             (dtq--rsync-remote-tunnel-eligible-p job))
+        (progn
+          (setf (dtq-job-remote-stage job) 'tunnel
+                (dtq-job-fallback-count job) (1+ (dtq-job-fallback-count job))
+                (dtq-job-state job) 'queued
+                (dtq-job-last-error job)
+                (format "Direct remote rsync failed (exit %d); trying SSH reverse tunnel" exit-code))
+          (message "[DTQ] %s: direct host-to-host rsync failed; trying SSH reverse tunnel"
+                   (dtq-job-id job)))
+      (setf (dtq-job-fallback-count job) (1+ (dtq-job-fallback-count job))
+            (dtq-job-backend job) 'tramp-worker
+            (dtq-job-state job) 'queued
+            (dtq-job-last-probe-at job) (float-time)
+            (dtq-job-last-error job)
+            (format "Remote rsync (%s) failed (exit %d); falling back to TRAMP worker"
+                    (or (dtq-job-remote-stage job) 'direct) exit-code))
+      (message "[DTQ] %s: remote rsync failed; falling back to TRAMP worker"
+               (dtq-job-id job))))
    ;; Auth or hop/rsync mismatch on remote job -> rescue with TRAMP worker (capped), else AUTH_REQUIRED
    ((and (dtq--tramp-alive-or-usable-p job) (dtq--auth-error-p exit-code err-text))
     (dtq-rclone-clear-env-cache)
@@ -1713,6 +1907,7 @@ never appear in `ps' argv or hit ARG_MAX."
         :machine-key (dtq-job-machine-key job)
         :backend (dtq-job-backend job)
         :preferred-backend (dtq-job-preferred-backend job)
+        :remote-stage (dtq-job-remote-stage job)
         :state (dtq-job-state job)
         :conflict-policy (dtq-job-conflict-policy job)
         :verify-checksum (dtq-job-verify-checksum job)
@@ -1757,6 +1952,8 @@ never appear in `ps' argv or hit ARG_MAX."
    :machine-key (or (plist-get plist :machine-key) "local")
    :backend (or (plist-get plist :backend) 'rsync)
    :preferred-backend (or (plist-get plist :preferred-backend) (plist-get plist :backend) 'rsync)
+   :remote-stage (let ((st (plist-get plist :remote-stage)))
+                   (when (memq st '(same-host direct tunnel)) st))
    :state (plist-get plist :state)
    :conflict-policy (plist-get plist :conflict-policy)
    :verify-checksum (plist-get plist :verify-checksum)
@@ -1859,7 +2056,7 @@ Return the number of interrupted RUNNING jobs recovered, or nil on failure."
             ;; Never publish a partially checked queue if a PID probe fails.
             (dolist (job jobs)
               ;; Recheck legacy routes before publishing the recovered queue.
-              (when (and (memq (dtq-job-backend job) '(rsync rclone container))
+              (when (and (memq (dtq-job-backend job) '(rsync rsync-remote rclone container))
                          (not (eq (dtq-job-backend job)
                                   (dtq--classify-backend (dtq-job-sources job)
                                                          (dtq-job-dest job)

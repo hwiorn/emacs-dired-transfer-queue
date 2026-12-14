@@ -4,6 +4,7 @@ rule SafeTransfer {
   ensures: default overwrite copies replace differing content even with equal size and mtime
   ensures: repeated rsync backup transfers preserve earlier backup generations
   ensures: rsync backup copies preserve and replace differing content even with equal size and mtime
+  ensures: remote-to-remote SSH copies attempt direct or tunneled rsync and automatically fall back to tramp-worker on any failure
 }
 rule SafeTrash {
   when: trash or undo requested
