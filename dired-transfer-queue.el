@@ -92,7 +92,8 @@ When nil, auto-checks \"rclone/config\" in the password store if present."
 
 (defcustom dtq-rsync-use-append-verify nil
   "When non-nil, pass `--append-verify' on GNU rsync 3.1+.
-Disabled by default so `'overwrite' safely replaces modified files."
+Ignored for moves and backups.  Disabled by default so overwrite
+safely replaces modified files."
   :type 'boolean
   :group 'dired-transfer-queue)
 
@@ -795,7 +796,9 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
   (dtq--check-fast-route job 'rsync)
   (let* ((gnu-v3 (dtq--rsync-supports-info-progress2-p))
          (moving (eq (dtq-job-op job) 'move))
-         (append-verify (and gnu-v3 dtq-rsync-use-append-verify (not moving)))
+         (backup (eq (dtq-job-conflict-policy job) 'backup))
+         (append-verify (and gnu-v3 dtq-rsync-use-append-verify
+                             (not moving) (not backup)))
          (remote-vec (or (dtq--dissect (dtq-job-dest job))
                          (dtq--dissect (car (dtq-job-sources job)))))
          (protect-args (and remote-vec gnu-v3))
@@ -822,8 +825,8 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
       ;; The default "~" suffix silently replaces an earlier backup on retry.
       ('backup (setq args (append args (list "-b" (format-time-string
                                                    "--suffix=.dtq-%s%N~"))))))
-    ;; Size and mtime alone cannot establish that overwrite is complete.
-    (when (or moving (dtq-job-verify-checksum job)
+    ;; Equal size and mtime can hide a replacement that needs a backup.
+    (when (or moving backup (dtq-job-verify-checksum job)
               (and (eq (dtq-job-conflict-policy job) 'overwrite)
                    (not append-verify)))
       (setq args (append args '("-c"))))

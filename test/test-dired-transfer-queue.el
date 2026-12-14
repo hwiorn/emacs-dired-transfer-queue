@@ -59,6 +59,12 @@
         (setenv "RCLONE_CONFIG_DTQTEST_TYPE" "local"))
       (let ((cmd (dtq--build-command (dtq--make-job :sources (list src) :dest dest))))
         (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd)))))
+      (when (eq dtq-default-conflict-policy 'backup)
+        (let ((backups (directory-files dir t "^item[.]dtq-.*~$")))
+          (should (= 1 (length backups)))
+          (should (equal "old" (with-temp-buffer
+                                 (insert-file-contents (car backups))
+                                 (buffer-string))))))
       (should (equal "new" (with-temp-buffer
                              (insert-file-contents target)
                              (buffer-string)))))))
@@ -88,6 +94,11 @@
                                        (buffer-string)))
                                    (directory-files dir t "^item.+"))
                            #'string<))))))
+
+(ert-deftest dtq-rsync-backup-equal-metadata ()
+  (skip-unless (executable-find dtq-rsync-program))
+  (let ((dtq-default-conflict-policy 'backup))
+    (dtq-test--overwrite-copy nil)))
 
 (ert-deftest dtq-six-rsync-overwrite-copy ()
   (skip-unless (executable-find dtq-rsync-program))
