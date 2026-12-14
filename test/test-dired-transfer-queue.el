@@ -2381,9 +2381,9 @@
       (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
         (dtq-enqueue 'copy '("/src/a/" "/src/b/") "/out/" :no-schedule t)
         (should (= 1 (length dtq--jobs)))))
-    ;; M-03: manual resume disables -W even after retries reset to 0
+    ;; M-03/R-02: manual resume disables -W via dtq--schedule while first run keeps -W
     (let ((j-res (dtq--make-job :op 'copy :sources '("/tmp/a") :dest "/ssh:u@nas.local:/d/")))
-      (setf (dtq-job-attempted j-res) t
+      (setf (dtq-job-resuming j-res) t
             (dtq-job-retries j-res) 0
             (dtq-job-state j-res) 'queued)
       (should-not (member "-W" (dtq--build-rsync-command j-res))))
@@ -2402,6 +2402,67 @@
       (should (= 90 (dtq-job-progress-pct j-rc)))
       (should (= 1 (dtq-job-files-remaining j-rc)))
       (should (= 1 (dtq-job-files-total j-rc))))))
+
+(ert-deftest dtq-scheduler-first-run-keeps-whole-file-and-resume-disables ()
+  "R-02: First scheduled LAN run keeps -W; subsequent manual resume disables -W."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy :sources '("/tmp/a.bin") :dest "/ssh:u@nas.local:/d/"))
+          (cmds nil))
+      (setq dtq--jobs (list job))
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j) (push (dtq--build-rsync-command j) cmds))))
+        ;; First run via scheduler -> -W must be present
+        (dtq--schedule)
+        (should (member "-W" (car cmds)))
+        ;; Simulate manual resume -> second run via scheduler -> -W must be absent
+        (setf (dtq-job-state job) 'queued
+              (dtq-job-retries job) 0)
+        (dtq--schedule)
+        (should-not (member "-W" (car cmds)))))))
+
+(ert-deftest dtq-scheduler-probe-shares-generation-and-rejects-stale ()
+  "R-01: Async probe spawned by dtq--schedule shares attempt generation; older probes are ignored."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/a.bin")
+                              :dest "/ssh:bob@hostB:/backup/"))
+          (sentinels nil))
+      (setf (dtq-job-backend job) 'tramp-worker
+            (dtq-job-preferred-backend job) 'rsync-remote
+            (dtq-job-fallback-count job) 1
+            (dtq-job-last-probe-at job) 0.0)
+      (setq dtq--jobs (list job))
+      (cl-letf (((symbol-function 'make-process)
+                 (lambda (&rest plist)
+                   (push (plist-get plist :sentinel) sentinels)
+                   'fake-proc))
+                ((symbol-function 'process-status) (lambda (_p) 'exit))
+                ((symbol-function 'process-exit-status) (lambda (_p) 0))
+                ((symbol-function 'dtq--start-job) #'ignore))
+        ;; Attempt 1: scheduler bumps generation before probe -> current probe succeeds
+        (dtq--schedule)
+        (let ((s1 (car sentinels)))
+          (funcall s1 'fake-proc "finished\n")
+          (should (dtq-job-pending-promotion job))
+          ;; Attempt 2: scheduler bumps generation again -> s1 from attempt 1 is now stale
+          (setf (dtq-job-pending-promotion job) nil
+                (dtq-job-state job) 'queued
+                (dtq-job-last-probe-at job) 0.0)
+          (dtq--schedule)
+          (funcall s1 'fake-proc "finished\n")
+          (should-not (dtq-job-pending-promotion job)))))))
+
+(ert-deftest dtq-prefix-endpoint-concurrency-cap-honored-with-parallel-threads ()
+  "M-04: Prefix rules like \"vol:\" or \"ssh:nas\" in dtq-machine-concurrency-alist are not overridden."
+  (dtq-test--with-clean-state
+    (let ((dtq-machine-concurrency-alist '(("ssh:nas" . 1) ("*" . 2)))
+          (dtq-max-concurrent-global 4)
+          (dtq-rsync-parallel-threads 4)
+          (started nil))
+      (cl-letf (((symbol-function 'dtq--start-job) (lambda (j) (push (dtq-job-id j) started))))
+        (dtq-enqueue 'copy '("/tmp/f1" "/tmp/f2" "/tmp/f3") "/ssh:u@nas-01.local:/backup/")
+        (should (= 3 (length dtq--jobs)))
+        (should (= 1 (length started)))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

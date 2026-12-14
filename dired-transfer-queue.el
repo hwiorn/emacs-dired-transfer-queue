@@ -318,6 +318,7 @@ Disabled by default for compatibility with macOS/BSD openrsync."
   (remote-stage nil :type symbol)          ; nil | 'same-host | 'direct | 'tunnel
   (dest-is-dir nil :type symbol)           ; nil | 'dir | 'file (recorded initial intent)
   (pending-promotion nil :type boolean)    ; runtime flag: promote after active worker finishes
+  (resuming nil :type boolean)             ; runtime flag: current attempt is a retry/resume
   (error-class nil :type symbol)           ; runtime error class: nil | 'filesystem | 'unsupported
   (state 'queued :type symbol)             ; 'queued | 'running | 'paused | 'auth-required | 'resumable | 'done | 'failed | 'cancelled
   (conflict-policy 'overwrite :type symbol)
@@ -760,8 +761,8 @@ slow links or highly compressible payloads over non-LAN links."
 
 (defun dtq--should-whole-file-p (job)
   "Return non-nil if rsync should pass `-W' (`--whole-file') for JOB."
-  ;; M-03: disable -W on any retry or manual resume (attempted is already t).
-  (let ((resuming (or (dtq-job-attempted job)
+  ;; M-03 & R-02: keep -W on first run; disable on retry or manual resume.
+  (let ((resuming (or (dtq-job-resuming job)
                       (> (dtq-job-retries job) 0)
                       (eq (dtq-job-state job) 'resumable))))
     (pcase dtq-rsync-whole-file
@@ -2123,11 +2124,19 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                           (member machine-key (dtq--job-endpoints j)))))
                dtq--jobs))
 
+(defun dtq--explicit-machine-limit-p (machine-key)
+  "Return non-nil if MACHINE-KEY matches an explicit non-wildcard cap rule."
+  (or (assoc machine-key dtq-machine-concurrency-alist)
+      (cl-find-if (lambda (entry)
+                    (and (not (equal (car entry) "*"))
+                         (string-prefix-p (car entry) machine-key)))
+                  dtq-machine-concurrency-alist)))
+
 (defun dtq--effective-endpoint-limit (ep job)
   "Return concurrency limit for EP, bounded by explicit caps and global cap."
-  ;; M-04: never override explicit endpoint caps or dtq-max-concurrent-global.
+  ;; M-04: never override explicit exact/prefix endpoint caps or global cap.
   (let ((base (dtq--machine-limit ep))
-        (explicit-cap (assoc ep dtq-machine-concurrency-alist)))
+        (explicit-cap (dtq--explicit-machine-limit-p ep)))
     (min dtq-max-concurrent-global
          (if (and (not explicit-cap)
                   (memq (dtq-job-backend job) '(rsync rsync-remote))
@@ -2186,8 +2195,12 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
               (progn
                 ;; N-R1 & M-R5: apply deferred promotion inside error boundary before reserving slot.
                 (dtq--apply-pending-promotion job)
-                ;; Reserve the slot before credential lookup can dispatch sentinels.
-                (setf (dtq-job-state job) 'running
+                ;; R-01 & R-02: capture resuming state and bump attempt generation before probe/launch.
+                (setf (dtq-job-resuming job)
+                      (or (dtq-job-attempted job) (> (dtq-job-retries job) 0))
+                      (dtq-job-setup-generation job)
+                      (1+ (dtq-job-setup-generation job))
+                      (dtq-job-state job) 'running
                       (dtq-job-attempted job) t)
                 ;; If previously demoted to tramp-worker, probe asynchronously without blocking UI
                 (when (and (eq (dtq-job-backend job) 'tramp-worker)
@@ -2536,9 +2549,7 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
 
 (defun dtq--launch-job (job environment)
   "Launch JOB with prepared ENVIRONMENT."
-  ;; M-02: bump generation on every launch attempt so stale probes cannot apply.
-  (setf (dtq-job-setup-generation job) (1+ (dtq-job-setup-generation job))
-        (dtq-job-trashed-items job) nil
+  (setf (dtq-job-trashed-items job) nil
         (dtq-job-partial-line job) ""
         (dtq-job-error-class job) nil)
   (let* ((cmd (dtq--build-command job))
