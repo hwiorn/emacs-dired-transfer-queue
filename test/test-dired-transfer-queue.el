@@ -2330,6 +2330,7 @@
                (cmd (dtq--build-command job)))
           (should (eq 'blitcp (dtq-job-backend job)))
           (should (equal (car cmd) "blitcp"))
+          (should (member "--include-node-modules" cmd))
           (should (member "--no-verify" cmd))
           (should (member "--no-cache" cmd))
           ;; With verify-checksum -> omits --no-verify
@@ -2347,6 +2348,60 @@
                                            :conflict-policy 'backup))))
         (should (eq 'rsync (dtq-job-backend
                             (dtq--make-job :op 'move :sources '("/tmp/a.dat") :dest "/tmp/out/"))))))))
+
+(ert-deftest dtq-blitcp-large-threshold-keeps-small-files-on-rsync ()
+  "Under dtq-prefer-blitcp-local 'large, small single files stay on rsync while large/dirs use blitcp."
+  (dtq-test--with-clean-state
+    (let* ((dtq-prefer-blitcp-local 'large)
+           (dtq-blitcp-min-size-bytes 100)
+           (small (expand-file-name "small.txt" tmp-dir))
+           (big (expand-file-name "big.bin" tmp-dir))
+           (dst (expand-file-name "out/" tmp-dir)))
+      (write-region "tiny" nil small nil 'silent)
+      (write-region (make-string 200 ?x) nil big nil 'silent)
+      (cl-letf (((symbol-function 'executable-find)
+                 (lambda (cmd) (when (equal cmd "blitcp") "/usr/local/bin/blitcp"))))
+        (should (eq 'rsync (dtq-job-backend (dtq--make-job :op 'copy :sources (list small) :dest dst))))
+        (should (eq 'blitcp (dtq-job-backend (dtq--make-job :op 'copy :sources (list big) :dest dst))))))))
+
+(ert-deftest dtq-audit-h02-h03-m03-m04-m06-regressions ()
+  "Regression suite for H-02 (fast move -c), H-03 (trailing-slash writes), M-03 (manual resume -W), M-04 (caps), M-06 (rclone pct)."
+  (dtq-test--with-clean-state
+    ;; H-02: fast checksum mode STILL forces -c for move and backup
+    (let ((dtq-rsync-checksum-mode 'fast))
+      (let ((j-move (dtq--make-job :op 'move :sources '("/tmp/a") :dest "/ssh:u@nas.local:/d/"))
+            (j-bak  (dtq--make-job :op 'copy :sources '("/tmp/a") :dest "/ssh:u@nas.local:/d/"
+                                   :conflict-policy 'backup)))
+        (should (member "-c" (dtq--build-rsync-command j-move)))
+        (should (member "-c" (dtq--build-rsync-command j-bak)))))
+    ;; H-03: trailing-slash sources lock full dest and are not parallel-sharded
+    (let ((dtq-rsync-parallel-threads 4)
+          (j-slash (dtq--make-job :op 'copy :sources '("/src/a/") :dest "/out/")))
+      (should (equal '("/out/") (dtq--writes j-slash)))
+      (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
+        (dtq-enqueue 'copy '("/src/a/" "/src/b/") "/out/" :no-schedule t)
+        (should (= 1 (length dtq--jobs)))))
+    ;; M-03: manual resume disables -W even after retries reset to 0
+    (let ((j-res (dtq--make-job :op 'copy :sources '("/tmp/a") :dest "/ssh:u@nas.local:/d/")))
+      (setf (dtq-job-attempted j-res) t
+            (dtq-job-retries j-res) 0
+            (dtq-job-state j-res) 'queued)
+      (should-not (member "-W" (dtq--build-rsync-command j-res))))
+    ;; M-04: explicit global cap is never exceeded by dtq-rsync-parallel-threads
+    (setq dtq--jobs nil)
+    (let ((dtq-max-concurrent-global 2)
+          (dtq-rsync-parallel-threads 6)
+          (started nil))
+      (cl-letf (((symbol-function 'dtq--start-job) (lambda (j) (push (dtq-job-id j) started))))
+        (dtq-enqueue 'copy '("/tmp/f1" "/tmp/f2" "/tmp/f3" "/tmp/f4") "/ssh:u@nas.local:/d/")
+        (should (= 2 (length started)))))
+    ;; M-06: rclone file-count line does not clobber byte progress percentage
+    (let ((j-rc (dtq--make-job :op 'copy :sources '("/tmp/a") :dest "/rclone:gd:/d/")))
+      (dtq--parse-progress-line j-rc "Transferred: 900 MiB / 1000 MiB, 90%, 1 MiB/s, ETA 1m")
+      (dtq--parse-progress-line j-rc "Transferred: 0 / 1, 0%")
+      (should (= 90 (dtq-job-progress-pct j-rc)))
+      (should (= 1 (dtq-job-files-remaining j-rc)))
+      (should (= 1 (dtq-job-files-total j-rc))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
