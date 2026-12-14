@@ -40,6 +40,37 @@
 
 ;;; 1. Routing, multi-hop synthesis, and compression policy
 
+(defun dtq-test--overwrite-copy (remote)
+  "Check equal metadata copies with local rsync or a local rclone REMOTE."
+  (dtq-test--with-clean-state
+    (let* ((dtq--rsync-supports-info-progress2 'unknown)
+           (src (expand-file-name "item" tmp-dir))
+           (dir (expand-file-name "out/" tmp-dir))
+           (target (expand-file-name "item" dir))
+           (default-directory (file-name-as-directory tmp-dir))
+           (dest (if remote "/rclone:dtqtest:/out/" dir))
+           (process-environment (copy-sequence process-environment)))
+      (make-directory dir)
+      (write-region "new" nil src nil 'silent)
+      (write-region "old" nil target nil 'silent)
+      (set-file-times target (file-attribute-modification-time (file-attributes src)))
+      (when remote
+        (setenv "RCLONE_CONFIG" null-device)
+        (setenv "RCLONE_CONFIG_DTQTEST_TYPE" "local"))
+      (let ((cmd (dtq--build-command (dtq--make-job :sources (list src) :dest dest))))
+        (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd)))))
+      (should (equal "new" (with-temp-buffer
+                             (insert-file-contents target)
+                             (buffer-string)))))))
+
+(ert-deftest dtq-six-rsync-overwrite-copy ()
+  (skip-unless (executable-find dtq-rsync-program))
+  (dtq-test--overwrite-copy nil))
+
+(ert-deftest dtq-six-rclone-overwrite-copy ()
+  (skip-unless (executable-find dtq-rclone-program))
+  (dtq-test--overwrite-copy t))
+
 (ert-deftest dtq-safe-transfer-rsync-move-checks-content ()
   (dtq-test--with-clean-state
     (let ((dtq-rsync-use-append-verify t))

@@ -820,8 +820,10 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
       ('update (setq args (append args '("-u"))))
       ('skip   (setq args (append args '("--ignore-existing"))))
       ('backup (setq args (append args '("-b")))))
-    ;; --remove-source-files can unlink a quick-check match without copying.
-    (when (or moving (dtq-job-verify-checksum job))
+    ;; Size and mtime alone cannot establish that overwrite is complete.
+    (when (or moving (dtq-job-verify-checksum job)
+              (and (eq (dtq-job-conflict-policy job) 'overwrite)
+                   (not append-verify)))
       (setq args (append args '("-c"))))
     (when moving
       (setq args (append args '("--remove-source-files"))))
@@ -873,7 +875,7 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
                        (concat (string-remove-suffix "/" dst-ep) "/" base)))))
     (pcase (dtq-job-conflict-policy job)
       ;; Even --checksum falls back to size alone on hashless backends.
-      ('overwrite (when moving (setq args (append args '("--ignore-times")))))
+      ('overwrite (setq args (append args '("--ignore-times"))))
       ('update (setq args (append args '("--update"))))
       ('skip   (setq args (append args '("--ignore-existing")))))
     (when (dtq-job-verify-checksum job)
