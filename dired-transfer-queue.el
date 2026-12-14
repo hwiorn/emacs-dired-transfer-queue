@@ -974,11 +974,11 @@ never appear in `ps' argv or hit ARG_MAX."
                                      (or (file-exists-p trashed) (file-symlink-p trashed)))
                             (if (or (file-exists-p orig) (file-symlink-p orig))
                                 (princ (format "[DTQ-WARN] Skipped undo (target exists): %s\n" orig))
-                              (when (and expected
-                                         (not (equal expected
-                                                     (file-attribute-file-identifier
-                                                      (file-attributes trashed)))))
-                                (error "Trash item changed since deletion: %s" trashed))
+                              (unless (and expected
+                                           (equal expected
+                                                  (file-attribute-file-identifier
+                                                   (file-attributes trashed))))
+                                (error "Unverified Trash identity; restore manually: %s" trashed))
                               (when (and parent (not (file-directory-p parent)))
                                 (make-directory parent t))
                               (rename-file trashed orig nil))))

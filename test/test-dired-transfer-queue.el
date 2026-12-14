@@ -572,7 +572,9 @@
          (trash (make-temp-file (expand-file-name "trash" user-emacs-directory)))
          (info (make-temp-file (expand-file-name "other" user-emacs-directory)))
          (job (dtq--make-job :op 'undo :sources (list orig)
-                             :undo-batch (list (list :orig orig :trash trash :info info)))))
+                             :undo-batch (list (list :orig orig :trash trash :info info
+                                                     :file-id (file-attribute-file-identifier
+                                                               (file-attributes trash)))))))
     (unwind-protect
         (let ((cmd (dtq--build-tramp-worker-command job)))
           (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
@@ -876,6 +878,19 @@
         (dtq--schedule)
         (should (eq (dtq-job-state job) 'paused))
         (should-not (file-exists-p script))))))
+
+(ert-deftest dtq-legacy-reused-trash-path-fails-closed ()
+  (dtq-test--with-clean-state
+    (let* ((user-emacs-directory tmp-dir)
+           (orig (expand-file-name "original" tmp-dir))
+           (trash (expand-file-name "reused" tmp-dir))
+           (job (dtq--make-job :op 'undo :sources (list orig)
+                               :undo-batch (list (list :orig orig :trash trash))))
+           (cmd (dtq--build-tramp-worker-command job)))
+      (with-temp-file trash (insert "replacement"))
+      (should-not (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+      (should (file-exists-p trash))
+      (should-not (file-exists-p orig)))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
