@@ -1122,5 +1122,19 @@
                   (should (string-match-p "Cannot verify remote source" (buffer-string))))))))
       (delete-directory user-emacs-directory t))))
 
+(ert-deftest dtq-third-reclassifies-legacy-fast-routes ()
+  (dtq-test--with-clean-state
+    (dolist (spec '((rsync "/ssh:h::module") (rclone "/rclone:user@drive:/file")))
+      (let ((job (dtq-enqueue 'copy (list (cadr spec)) "/out/" :no-schedule t)))
+        (setf (dtq-job-backend job) (car spec)
+              (dtq-job-preferred-backend job) (car spec))))
+    (dtq-save-state)
+    (setq dtq--jobs nil)
+    (dtq-load-state)
+    (should (= 2 (length dtq--jobs)))
+    (dolist (job dtq--jobs)
+      (should (eq (dtq-job-backend job) 'tramp-worker))
+      (should (eq (dtq-job-preferred-backend job) 'tramp-worker)))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

@@ -1641,6 +1641,14 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
                  (ownership (make-hash-table :test #'equal)))
             ;; Never publish a partially checked queue if a PID probe fails.
             (dolist (job jobs)
+              ;; Recheck legacy routes before publishing the recovered queue.
+              (when (and (memq (dtq-job-backend job) '(rsync rclone container))
+                         (not (eq (dtq-job-backend job)
+                                  (dtq--classify-backend (dtq-job-sources job)
+                                                         (dtq-job-dest job)
+                                                         (dtq-job-op job)))))
+                (setf (dtq-job-backend job) 'tramp-worker
+                      (dtq-job-preferred-backend job) 'tramp-worker))
               (let ((id (dtq-job-id job)))
                 (when (gethash id ownership)
                   (error "Duplicate saved transfer ID: %s" id))
