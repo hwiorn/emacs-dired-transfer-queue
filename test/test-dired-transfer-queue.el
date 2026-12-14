@@ -33,7 +33,10 @@
           (dtq-machine-concurrency-alist '(("local" . 1) ("vol:" . 1) ("nas" . 1) ("*" . 2)))
           (dtq-no-compress-hosts nil)
           (dtq-auto-resume-on-startup nil)
-          (dtq--rsync-supports-info-progress2 t))
+          (dtq-prefer-blitcp-local nil)
+          (dtq--rsync-supports-info-progress2 t)
+          (dtq--rsync-compress-alg nil)
+          (dtq--host-speed-mbps (make-hash-table :test #'equal)))
      (unwind-protect
          (progn ,@body)
        (delete-directory tmp-dir t))))
@@ -1686,9 +1689,9 @@
       (should (string-match-p "rsync" remote-cmd))
       (should-not (string-match-p " -z " remote-cmd))
       (should (string-match-p "/srv/my\\\\ file\\.bin\\|'/srv/my file.bin'" remote-cmd)))
-    ;; 2. Direct hostA -> hostB with -A, BatchMode=yes, compression
+    ;; 2. Direct hostA -> hostB with -A, BatchMode=yes, compression for high-ratio .log
     (let* ((job (dtq--make-job :op 'copy
-                               :sources '("/ssh:alice@hostA#2222:/srv/a.bin")
+                               :sources '("/ssh:alice@hostA#2222:/srv/app.log")
                                :dest "/ssh:bob@hostB#2200:/backup/"))
            (cmd (dtq--build-command job))
            (remote-cmd (car (last cmd))))
@@ -1891,7 +1894,7 @@
   (dtq-test--with-clean-state
     (let* ((dtq-remote-rsync-program "/opt/homebrew/bin/rsync")
            (job (dtq--make-job :op 'copy
-                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :sources '("/ssh:alice@hostA:/srv/app.log")
                                :dest "/ssh:bob@hostB:/backup/"))
            (cmd (dtq--build-command job))
            (remote-cmd (car (last cmd))))
@@ -1939,12 +1942,14 @@
         (should (eq 'direct (dtq-job-remote-stage job)))))))
 
 (ert-deftest dtq-remote-shared-endpoint-concurrency ()
-  "M3: A->B and A->C share ssh:hostA concurrency cap and auth-blocked state."
+  "M3/N-R4: A->B and A->C rsync-remote jobs share ssh:hostA concurrency cap and auth-blocked state."
   (dtq-test--with-clean-state
     (let* ((dtq-machine-concurrency-alist '(("ssh:hostA" . 1) ("*" . 2)))
-           (j1 (dtq--make-job :op 'copy :sources '("/ssh:hostA:/a") :dest "/ssh:hostB:/b"))
-           (j2 (dtq--make-job :op 'copy :sources '("/ssh:hostA:/c") :dest "/ssh:hostC:/d"))
+           (j1 (dtq--make-job :op 'copy :sources '("/ssh:a@hostA:/a") :dest "/ssh:b@hostB:/b/"))
+           (j2 (dtq--make-job :op 'copy :sources '("/ssh:a@hostA:/c") :dest "/ssh:c@hostC:/d/"))
            (started nil))
+      (should (eq 'rsync-remote (dtq-job-backend j1)))
+      (should (eq 'rsync-remote (dtq-job-backend j2)))
       (setq dtq--jobs (list j1 j2))
       (cl-letf (((symbol-function 'dtq--start-job)
                  (lambda (j) (push (dtq-job-id j) started))))
@@ -2035,23 +2040,29 @@
       (should (string-match-p " -c " remote-cmd)))))
 
 (ert-deftest dtq-worker-preserves-initial-dest-intent-on-retry ()
-  "H-R3: Copying /data/project/ to non-existent /backup/renamed never nests /backup/renamed/project/ on retry."
+  "H-R3/N-R3: Worker emits [DTQ-DEST-INTENT] without main-thread I/O and retry never nests."
   (dtq-test--with-clean-state
     (let* ((src-dir (expand-file-name "project/" tmp-dir))
            (dst-renamed (expand-file-name "renamed" tmp-dir)))
       (make-directory src-dir t)
       (write-region "a" nil (expand-file-name "a.txt" src-dir) nil 'silent)
       (write-region "b" nil (expand-file-name "b.txt" src-dir) nil 'silent)
-      ;; Create job BEFORE dst-renamed exists -> dest-is-dir recorded as 'file
+      ;; N-R3: dtq--make-job performs zero main-thread stat on non-trailing-slash dest
       (let ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-renamed
                                 :backend 'tramp-worker :conflict-policy 'skip)))
-        (should (eq 'file (dtq-job-dest-is-dir job)))
-        ;; Simulate partial first attempt creating dst-renamed/a.txt
-        (make-directory dst-renamed t)
-        (write-region "a" nil (expand-file-name "a.txt" dst-renamed) nil 'silent)
-        ;; Retry with tramp-worker must write b.txt into dst-renamed/, NOT dst-renamed/project/
-        (let ((cmd (dtq--build-tramp-worker-command job)))
-          (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd)))))
+        (should (null (dtq-job-dest-is-dir job)))
+        ;; First worker run emits [DTQ-DEST-INTENT file] before mutating dest
+        (let* ((cmd (dtq--build-tramp-worker-command job))
+               (out (with-output-to-string
+                      (with-current-buffer standard-output
+                        (should (zerop (apply #'call-process (car cmd) nil t nil (cdr cmd))))))))
+          (should (string-match-p "\\[DTQ-DEST-INTENT file\\]" out))
+          (dtq--ingest-output job out t)
+          (should (eq 'file (dtq-job-dest-is-dir job))))
+        ;; Simulate partial state (delete b.txt) and retry -> must NOT nest renamed/project/
+        (delete-file (expand-file-name "b.txt" dst-renamed))
+        (let ((cmd2 (dtq--build-tramp-worker-command job)))
+          (should (zerop (apply #'call-process (car cmd2) nil nil nil (cdr cmd2)))))
         (should (file-exists-p (expand-file-name "b.txt" dst-renamed)))
         (should-not (file-exists-p (expand-file-name "project" dst-renamed)))))))
 
@@ -2096,7 +2107,7 @@
           (should (file-regular-p dst-file)))))))
 
 (ert-deftest dtq-worker-blocks-self-recursive-directory-copy ()
-  "H-R5: Worker refuses to copy a directory into itself."
+  "H-R5/N-R2: Worker refuses self-recursive copy BEFORE creating target directory."
   (dtq-test--with-clean-state
     (let* ((src-dir (expand-file-name "selfproj" tmp-dir))
            (dst-inside (expand-file-name "backup/" src-dir)))
@@ -2105,7 +2116,9 @@
       (let* ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-inside
                                  :backend 'tramp-worker :conflict-policy 'overwrite))
              (cmd (dtq--build-tramp-worker-command job)))
-        (should-not (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))))))
+        (should-not (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+        ;; N-R2: source tree must remain completely untouched
+        (should-not (file-exists-p dst-inside))))))
 
 (ert-deftest dtq-worker-update-equal-mtime-different-size ()
   "M-R4: Worker update policy copies files when mtime is equal but size differs."
@@ -2125,11 +2138,12 @@
                        (with-temp-buffer (insert-file-contents dst) (buffer-string))))))))
 
 (ert-deftest dtq-async-probe-defers-promotion-while-worker-running ()
-  "M-R5: Async probe success during active tramp-worker defers backend switch until next launch."
+  "M-R5: Async probe defers promotion until queued->running and ignores cancelled/stale jobs."
   (dtq-test--with-clean-state
     (let ((job (dtq--make-job :op 'copy
                               :sources '("/ssh:alice@hostA:/srv/a.bin")
                               :dest "/ssh:bob@hostB:/backup/")))
+      (setq dtq--jobs (list job))
       (setf (dtq-job-backend job) 'tramp-worker
             (dtq-job-preferred-backend job) 'rsync-remote
             (dtq-job-fallback-count job) 1
@@ -2146,7 +2160,11 @@
           ;; Must NOT mutate backend while tramp-worker is active
           (should (eq 'tramp-worker (dtq-job-backend job)))
           (should (dtq-job-pending-promotion job))
-          ;; Once idle, deferred promotion applies cleanly
+          ;; Cancelled state must NEVER promote
+          (setf (dtq-job-state job) 'cancelled)
+          (should-not (dtq--apply-pending-promotion job))
+          (should (eq 'tramp-worker (dtq-job-backend job)))
+          ;; Once queued, deferred promotion applies cleanly
           (setf (dtq-job-state job) 'queued)
           (should (dtq--apply-pending-promotion job))
           (should (eq 'rsync-remote (dtq-job-backend job)))
@@ -2183,6 +2201,152 @@
         (dtq--handle-job-exit job 1 (substring long-tail 0 600))
         (should (eq 'tramp-worker (dtq-job-backend job)))
         (should (eq 'queued (dtq-job-state job)))))))
+
+(ert-deftest dtq-adaptive-compression-heuristic ()
+  "Compression engages only for slow links or high-ratio non-LAN payloads."
+  (dtq-test--with-clean-state
+    ;; 1. LAN host -> OFF even for highly compressible .log
+    (let ((j-lan (dtq--make-job :op 'copy :sources '("/tmp/app.log") :dest "/ssh:u@192.168.1.50:/data/")))
+      (should-not (dtq--should-compress-p j-lan)))
+    ;; 2. Non-LAN + high-ratio (.sql/.log) -> ON
+    (let ((j-high (dtq--make-job :op 'copy :sources '("/tmp/dump.sql") :dest "/ssh:u@prod.example.com:/data/")))
+      (should (dtq--should-compress-p j-high)))
+    ;; 3. Incompressible (.mp4/.zst) -> OFF even on measured slow link
+    (puthash "ssh:slow.example.com" 2.0 dtq--host-speed-mbps)
+    (let ((j-mp4 (dtq--make-job :op 'copy :sources '("/tmp/video.mp4") :dest "/ssh:u@slow.example.com:/data/")))
+      (should-not (dtq--should-compress-p j-mp4)))
+    ;; 4. Measured slow link (< 25 MB/s) + mixed/unknown (.bin) -> ON
+    (let ((j-slow (dtq--make-job :op 'copy :sources '("/tmp/data.bin") :dest "/ssh:u@slow.example.com:/data/")))
+      (should (dtq--should-compress-p j-slow)))
+    ;; 5. Measured fast link (>= 25 MB/s) -> OFF even for .log
+    (puthash "ssh:fast.example.com" 80.0 dtq--host-speed-mbps)
+    (let ((j-fast (dtq--make-job :op 'copy :sources '("/tmp/app.log") :dest "/ssh:u@fast.example.com:/data/")))
+      (should-not (dtq--should-compress-p j-fast)))
+    ;; 6. Unmeasured WAN + unknown (.bin) -> OFF by default
+    (let ((j-wan (dtq--make-job :op 'copy :sources '("/tmp/data.bin") :dest "/ssh:u@wan.example.com:/data/")))
+      (should-not (dtq--should-compress-p j-wan)))
+    ;; 7. Progress line updates EWMA speed cache
+    (let ((j-ewma (dtq--make-job :op 'copy :sources '("/tmp/a.bin") :dest "/ssh:u@ewma.example.com:/data/")))
+      (dtq--parse-progress-line j-ewma "10.0M  50%  5.00MB/s  0:00:02")
+      (should (< (gethash "ssh:ewma.example.com" dtq--host-speed-mbps) 10.0))
+      (should (dtq--should-compress-p j-ewma)))))
+
+(ert-deftest dtq-rsync-speed-optimization-options ()
+  "SSH transport disables TTY/X11/Compression; rsync honors -W, checksum-mode, inplace, zstd, cipher."
+  (dtq-test--with-clean-state
+    ;; LAN copy -> -W enabled, SSH has -T -x -o Compression=no, no -z
+    (let* ((dtq-ssh-cipher "aes128-gcm@openssh.com")
+           (job (dtq--make-job :op 'copy :sources '("/tmp/big.bin") :dest "/ssh:u@nas.local:/data/"))
+           (cmd (dtq--build-rsync-command job))
+           (ssh-cmd (nth (1+ (cl-position "-e" cmd :test #'equal)) cmd)))
+      (should (member "-W" cmd))
+      (should-not (member "-z" cmd))
+      (should (string-match-p "-T" ssh-cmd))
+      (should (string-match-p "-x" ssh-cmd))
+      (should (string-match-p "Compression=no" ssh-cmd))
+      (should (string-match-p "-c aes128-gcm@openssh.com" ssh-cmd))
+      ;; Resuming disables -W so delta/partial resume works
+      (setf (dtq-job-retries job) 1)
+      (should-not (member "-W" (dtq--build-rsync-command job))))
+    ;; Fast checksum mode + inplace + zstd compress choice + extra args
+    (let* ((dtq-rsync-checksum-mode 'fast)
+           (dtq-rsync-inplace t)
+           (dtq-rsync-compress-choice 'zstd)
+           (dtq-rsync-extra-args '("--preallocate"))
+           (job (dtq--make-job :op 'copy :sources '("/tmp/dump.sql") :dest "/ssh:u@wan.example.com:/data/"))
+           (cmd (dtq--build-rsync-command job)))
+      (should-not (member "-c" cmd))
+      (should (member "--inplace" cmd))
+      (should-not (member "--partial-dir=.rsync-partial" cmd))
+      (should (member "-z" cmd))
+      (should (member "--compress-choice=zstd" cmd))
+      (should (member "--preallocate" cmd)))))
+
+(ert-deftest dtq-promotion-save-error-does-not-strand-siblings ()
+  "N-R1: State save error during promotion never prevents scheduling sibling jobs."
+  (dtq-test--with-clean-state
+    (let* ((j1 (dtq--make-job :op 'copy :sources '("/ssh:a@hostA:/1") :dest "/ssh:b@hostB:/d1/"))
+           (j2 (dtq--make-job :op 'copy :sources '("/tmp/local.txt") :dest "/tmp/out/"))
+           (started nil))
+      (setf (dtq-job-backend j1) 'tramp-worker
+            (dtq-job-preferred-backend j1) 'rsync-remote
+            (dtq-job-pending-promotion j1) t)
+      (setq dtq--jobs (list j1 j2))
+      (cl-letf (((symbol-function 'dtq-save-state) (lambda () (error "disk full")))
+                ((symbol-function 'dtq--start-job) (lambda (j) (push (dtq-job-id j) started))))
+        (dtq--schedule)
+        (should (member (dtq-job-id j1) started))
+        (should (member (dtq-job-id j2) started))))))
+
+(ert-deftest dtq-rsync-parallel-threads-shards-and-schedules ()
+  "dtq-rsync-parallel-threads > 1 shards multi-file copies and runs shards concurrently."
+  (dtq-test--with-clean-state
+    (let ((dtq-rsync-parallel-threads 3)
+          (started nil))
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j) (push (dtq-job-id j) started))))
+        (dtq-enqueue 'copy '("/tmp/f1" "/tmp/f2" "/tmp/f3" "/tmp/f4" "/tmp/f5")
+                     "/ssh:u@nas.local:/backup/")
+        (should (= 3 (length dtq--jobs)))
+        (should (= 3 (length started)))))))
+
+(ert-deftest dtq-progress-eta-remaining-and-ui-columns ()
+  "Progress %, ETA, and remaining files parse from rsync/worker/rclone and render in UI."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy :sources '("/tmp/a" "/tmp/b") :dest "/ssh:u@nas.local:/d/")))
+      (setq dtq--jobs (list job))
+      (setf (dtq-job-state job) 'running)
+      ;; Rsync progress2 line with to-chk=12/50
+      (dtq--parse-progress-line job "  120.5M  42%  35.2MB/s  0:01:12 (xfr#38, to-chk=12/50)")
+      (should (= 42 (dtq-job-progress-pct job)))
+      (should (equal "0:01:12" (dtq-job-eta job)))
+      (should (= 12 (dtq-job-files-remaining job)))
+      (should (= 50 (dtq-job-files-total job)))
+      ;; Mode-line includes %, ETA, and remaining count
+      (dtq--update-mode-line)
+      (should (string-match-p "42%" dtq-mode-line-string))
+      (should (string-match-p "0:01:12" dtq-mode-line-string))
+      (should (string-match-p "12 left" dtq-mode-line-string))
+      ;; Queue buffer entry includes Remain column "12/50"
+      (let* ((entry (car (dtq--tabulated-entries)))
+             (cols (cadr entry)))
+        (should (equal " 42%" (aref cols 5)))
+        (should (equal "12/50" (aref cols 6))))
+      ;; Worker [DTQ-PROGRESS 50% 2/4]
+      (dtq--parse-progress-line job "[DTQ-PROGRESS 50% 2/4]")
+      (should (= 50 (dtq-job-progress-pct job)))
+      (should (= 2 (dtq-job-files-remaining job)))
+      (should (= 4 (dtq-job-files-total job))))))
+
+(ert-deftest dtq-local-blitcp-routing-command-and-rsync-fallback ()
+  "Local overwrite copy prefers blitcp when installed and falls back to rsync on failure."
+  (dtq-test--with-clean-state
+    (let ((dtq-prefer-blitcp-local t))
+      (cl-letf (((symbol-function 'executable-find)
+                 (lambda (cmd) (when (equal cmd "blitcp") "/usr/local/bin/blitcp")))
+                ((symbol-function 'dtq--schedule) #'ignore))
+        ;; Local overwrite copy -> blitcp
+        (let* ((job (dtq--make-job :op 'copy :sources '("/tmp/a.dat") :dest "/tmp/out/"))
+               (cmd (dtq--build-command job)))
+          (should (eq 'blitcp (dtq-job-backend job)))
+          (should (equal (car cmd) "blitcp"))
+          (should (member "--no-verify" cmd))
+          (should (member "--no-cache" cmd))
+          ;; With verify-checksum -> omits --no-verify
+          (setf (dtq-job-verify-checksum job) t)
+          (should-not (member "--no-verify" (dtq--build-command job)))
+          ;; On failure -> falls back automatically to rsync
+          (push job dtq--jobs)
+          (setf (dtq-job-state job) 'running)
+          (dtq--handle-job-exit job 1 "blitcp runtime error")
+          (should (eq 'rsync (dtq-job-backend job)))
+          (should (eq 'queued (dtq-job-state job))))
+        ;; Non-overwrite policy (backup/skip/update) or move -> stays on rsync
+        (should (eq 'rsync (dtq-job-backend
+                            (dtq--make-job :op 'copy :sources '("/tmp/a.dat") :dest "/tmp/out/"
+                                           :conflict-policy 'backup))))
+        (should (eq 'rsync (dtq-job-backend
+                            (dtq--make-job :op 'move :sources '("/tmp/a.dat") :dest "/tmp/out/"))))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
