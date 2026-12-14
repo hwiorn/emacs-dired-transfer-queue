@@ -1127,7 +1127,8 @@ never appear in `ps' argv or hit ARG_MAX."
      (when (executable-find dtq-rsync-program)
        (if-let* ((vec (or (dtq--dissect (dtq-job-dest job))
                           (dtq--dissect (car (dtq-job-sources job))))))
-           (let* ((ssh-args (dtq--build-ssh-transport-args vec))
+           (when-let* (((dtq--compute-hops vec))
+                       (ssh-args (dtq--build-ssh-transport-args vec))
                   (target (dtq--format-ssh-hop vec nil))
                   (process-environment (dtq--process-environment-for-job job)))
              (zerop (apply #'call-process (car ssh-args) nil nil nil
@@ -1167,7 +1168,7 @@ never appear in `ps' argv or hit ARG_MAX."
                     (dtq--dissect (car (dtq-job-sources job)))))
            (cmd (pcase (dtq-job-preferred-backend job)
                   ('rsync
-                   (when (and vec (executable-find dtq-rsync-program))
+                   (when (and vec (dtq--compute-hops vec) (executable-find dtq-rsync-program))
                      (append (dtq--build-ssh-transport-args vec)
                              (list "-o" "BatchMode=yes" "-o" "ConnectTimeout=5"
                                    "--" (dtq--format-ssh-hop vec nil) "command -v rsync"))))
@@ -1540,9 +1541,10 @@ never appear in `ps' argv or hit ARG_MAX."
                                         (null (dtq-job-process job)))
                                (if (dtq--pid-alive-p (dtq-job-pid job))
                                    (setq still-orphan t)
-                                 (setf (dtq-job-state job) 'resumable
+                                 (setf (dtq-job-state job)
+                                       (if (eq (dtq-job-op job) 'copy) 'resumable 'paused)
                                        (dtq-job-pid job) nil
-                                       (dtq-job-last-error job) "Orphan transfer exited (resumable)")
+                                       (dtq-job-last-error job) "Orphan exited; check partial results")
                                  (setq changed t))))
                            (unless still-orphan
                              (when (timerp dtq--orphan-watchdog-timer)
@@ -1622,7 +1624,7 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
                   (setq recovered (1+ recovered)))))
             (when has-orphan
               (dtq--start-orphan-watchdog))
-            (when (> recovered 0)
+            (when (or has-orphan (> recovered 0))
               (dtq-save-state)))
         (error
          (message "[DTQ] Warning: failed to load state file %s: %s"
@@ -1688,12 +1690,14 @@ Splits multi-source `rclone'/`container' or mixed-endpoint jobs automatically."
          (saved-external (bound-and-true-p my/trash-undo-stack))
          (saved-jobs dtq--jobs)
          (from-dtq (consp dtq--undo-stack))
-         (batch (if from-dtq
-                    (pop dtq--undo-stack)
-                  (when (and (boundp 'my/trash-undo-stack) my/trash-undo-stack)
-                    (pop my/trash-undo-stack)))))
+         (batch (car (or saved-stack saved-external))))
     (unless batch
       (user-error "No trashed items in DTQ undo stack"))
+    (unless (cl-every (lambda (entry) (plist-get entry :file-id)) batch)
+      (user-error "Missing file identity; restore manually from Trash"))
+    (if from-dtq
+        (pop dtq--undo-stack)
+      (when (boundp 'my/trash-undo-stack) (pop my/trash-undo-stack)))
     (when (and from-dtq
                (boundp 'my/trash-undo-stack)
                (equal (car my/trash-undo-stack) batch))

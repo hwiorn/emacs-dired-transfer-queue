@@ -892,5 +892,58 @@
       (should (file-exists-p trash))
       (should-not (file-exists-p orig)))))
 
+(ert-deftest dtq-test-probe-unresolvable-ssh-hop-never-fails-fallback-job ()
+  "Unresolvable SSH hop in promotion probe must not throw or fail a fallback tramp-worker job."
+  (dtq-test--with-clean-state
+    (let ((started nil)
+          (job (dtq-enqueue 'copy '("/tmp/a") "/ssh:bad-hop|ssh:nas:/data/" :no-schedule t)))
+      (setf (dtq-job-backend job) 'tramp-worker
+            (dtq-job-preferred-backend job) 'rsync
+            (dtq-job-fallback-count job) 1
+            (dtq-job-last-probe-at job) 0.0)
+      (cl-letf (((symbol-function 'dtq--compute-hops) (lambda (_vec) nil))
+                ((symbol-function 'dtq--start-job)
+                 (lambda (j)
+                   (setq started (dtq-job-id j))
+                   (setf (dtq-job-state j) 'running))))
+        (should-not (dtq--fast-backend-ready-p job))
+        (dtq--schedule)
+        (should (equal started (dtq-job-id job)))
+        (should (eq (dtq-job-state job) 'running))))))
+
+(ert-deftest dtq-test-orphan-watchdog-holds-non-copy-and-load-saves-live-orphan ()
+  "Live orphan flush persists on load, and exited non-copy orphan transitions to paused (not resumable)."
+  (dtq-test--with-clean-state
+    (let ((j-del (dtq-enqueue 'delete '("/tmp/x") nil :no-schedule t)))
+      (setf (dtq-job-state j-del) 'running
+            (dtq-job-pid j-del) 424242
+            (dtq-job-session-id j-del) "old-session")
+      (dtq-save-state)
+      (setq dtq--jobs nil
+            dtq--session-id "new-session")
+      (let ((saved nil)
+            (dtq--orphan-watchdog-timer nil))
+        (cl-letf (((symbol-function 'dtq--pid-alive-p) (lambda (_pid) t))
+                  ((symbol-function 'dtq-save-state) (lambda () (setq saved t))))
+          (dtq-load-state)
+          (should saved))
+        (when (timerp dtq--orphan-watchdog-timer)
+          (let ((fn (timer--function dtq--orphan-watchdog-timer)))
+            (cancel-timer dtq--orphan-watchdog-timer)
+            (setq dtq--orphan-watchdog-timer nil)
+            (cl-letf (((symbol-function 'dtq--pid-alive-p) (lambda (_pid) nil))
+                      ((symbol-function 'dtq--schedule) #'ignore))
+              (funcall fn)
+              (should (eq (dtq-job-state (car dtq--jobs)) 'paused)))))))))
+
+(ert-deftest dtq-legacy-undo-remains-on-stack ()
+  (dtq-test--with-clean-state
+    (let* ((batch '((:orig "/tmp/orig" :trash "/tmp/old")))
+           (dtq--undo-stack (list batch)))
+      (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
+        (should-error (dtq-undo-last-trash) :type 'user-error)
+        (should (equal dtq--undo-stack (list batch)))
+        (should-not dtq--jobs)))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
