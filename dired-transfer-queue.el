@@ -1048,7 +1048,8 @@ never appear in `ps' argv or hit ARG_MAX."
          (when (and (= (cdr parsed) (length wire))
                     (or (null extra)
                         (pcase extra
-                          (`(:file-id (,(pred integerp) ,(pred integerp))) t)))
+                          (`(:file-id (,(pred integerp) ,(pred integerp))) t)
+                          (`(:file-id (,(pred integerp) . ,(pred integerp))) t)))
                     (not (file-remote-p orig))
                     (not (file-remote-p trash))
                     (member orig (mapcar (lambda (src) (directory-file-name (expand-file-name src)))
@@ -2133,6 +2134,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
     (dtq-ui--check-detachable job)
     ;; Cancellation unlinks the queue's script.  Give the worker its own.
     (let ((worker (copy-dtq-job job))
+          prior-state
           handed-off)
       (setf (dtq-job-worker-script worker) nil)
       (unwind-protect
@@ -2141,12 +2143,17 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
                  (env (dtq--process-environment-for-job worker)))
             ;; Credential lookup can yield to the scheduler.
             (dtq-ui--check-detachable job)
+            (setq prior-state (dtq-job-state job))
             (dtq-cancel-job job)
             (let ((process-environment env))
               (vtermrs-detached-shell-command cmdline))
             (setq handed-off t)
             (message "[DTQ] Handed off %s to detached vtermrs session." (dtq-job-id job)))
         (unless handed-off
+          (when prior-state
+            (setf (dtq-job-state job) prior-state)
+            (dtq-save-state)
+            (dtq--refresh-ui))
           (when-let* ((script (dtq-job-worker-script worker)))
             (when (file-exists-p script) (delete-file script))))))))
 

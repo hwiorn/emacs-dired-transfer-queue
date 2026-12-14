@@ -826,6 +826,7 @@
                      (user-error "Dispatch failed"))))
           (should-error (dtq-ui-handoff-detached-at-point) :type 'user-error)
           (should script)
+          (should (eq (dtq-job-state job) 'queued))
           (should-not (file-exists-p script)))
       (delete-directory user-emacs-directory t))))
 
@@ -841,6 +842,15 @@
         (dtq-recover-on-startup)
         (should-not launched)
         (should-not dtq--jobs)))))
+
+(ert-deftest dtq-trash-identifier-wire-shapes ()
+  (dtq-test--with-clean-state
+    (dolist (id '((123 456) (123 . 456)))
+      (let ((job (dtq--make-job :op 'trash :sources '("/tmp/a") :dest "/tmp/bin")))
+        (dtq--parse-progress-line
+         job (format "[DTQ-TRASH-RECORD %S]"
+                     (list :orig "/tmp/a" :trash "/tmp/bin/a" :info nil :file-id id)))
+        (should (equal id (plist-get (car (dtq-job-trashed-items job)) :file-id)))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
