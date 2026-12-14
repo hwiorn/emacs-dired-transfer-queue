@@ -41,7 +41,7 @@
 ;;; 1. Routing, multi-hop synthesis, and compression policy
 
 (ert-deftest dtq-test-local-copy-uses-rsync-no-compression ()
-  "Local-to-local copy routes to rsync with partial/append-verify and NO -z compression."
+  "Local-to-local copy routes to rsync with partial and NO -z compression."
   (dtq-test--with-clean-state
     (let* ((job (dtq--make-job :op 'copy
                                :sources '("/tmp/src/bigdir")
@@ -50,7 +50,8 @@
       (should (eq (dtq-job-backend job) 'rsync))
       (should (equal (dtq-job-machine-key job) "vol:ext"))
       (should (member "--partial" cmd))
-      (should (member "--append-verify" cmd))
+      (should (member "--" cmd))
+      (should-not (member "--append-verify" cmd))
       (should-not (member "-z" cmd))
       (should-not (cl-some (lambda (a) (string-prefix-p "--skip-compress" a)) cmd)))))
 
@@ -92,17 +93,26 @@
       (should (eq (dtq-job-backend j-sudo) 'tramp-worker)))))
 
 (ert-deftest dtq-test-tramp-worker-command-injects-emacs-tramp-config ()
-  "Tier 3 TRAMP worker serializes tramp-default-proxies-alist and auth-source-pass."
+  "Tier 3 TRAMP worker writes 0600 script file (no --eval argv) with TRAMP/auth config."
   (dtq-test--with-clean-state
     (let* ((tramp-default-proxies-alist '(("internal\\.corp" nil "/ssh:jump:")))
            (job (dtq--make-job :op 'copy
                                :sources '("/sudo:root@internal.corp:/etc/conf")
                                :dest "/tmp/out/"))
            (cmd (dtq--build-tramp-worker-command job))
-           (joined (mapconcat #'identity cmd " ")))
-      (should (string-match-p "--batch" joined))
-      (should (string-match-p "tramp-default-proxies-alist" joined))
-      (should (string-match-p "auth-source-pass" joined)))))
+           (script-file (cadr (member "-l" cmd))))
+      (unwind-protect
+          (progn
+            (should (member "--batch" cmd))
+            (should-not (member "--eval" cmd))
+            (should (and script-file (file-exists-p script-file)))
+            (let ((body (with-temp-buffer
+                          (insert-file-contents script-file)
+                          (buffer-string))))
+              (should (string-match-p "tramp-default-proxies-alist" body))
+              (should (string-match-p "auth-source-pass" body))))
+        (when (and script-file (file-exists-p script-file))
+          (delete-file script-file))))))
 
 ;;; 2. Same-volume immediate rename vs cross-volume / copy queuing
 
@@ -344,6 +354,61 @@
           (should (member "RCLONE_CONFIG_MY_DAV_URL=https://dav.example.com" env2))
           (should (member "RCLONE_CONFIG_MY_DAV_USER=alice" env2))
           (should (member "RCLONE_CONFIG_MY_DAV_PASS=OBS:secret-v2" env2)))))))
+
+;;; 9. Audit Regression Tests (Security, Data Integrity, Chunking, Idempotency)
+
+(ert-deftest dtq-test-audit-read-eval-blocked-and-chunked-trash-record ()
+  "Subprocess output cannot trigger read-eval RCE, and split chunks with `)' parse cleanly."
+  (dtq-test--with-clean-state
+    (let ((pwned nil)
+          (rsync-job (dtq--make-job :op 'copy :sources '("/a") :dest "/b"))
+          (trash-job (dtq--make-job :op 'trash :sources '("/tmp/report (final)[1].pdf") :dest "/tmp/trash")))
+      ;; Malicious output on rsync job must be ignored completely
+      (dtq--ingest-output rsync-job "[DTQ-TRASH-RECORD (#.(setq pwned t))]\n")
+      (should-not pwned)
+      (should (null (dtq-job-trashed-items rsync-job)))
+      ;; Malicious output even on trash job must not eval #.
+      (dtq--ingest-output trash-job "[DTQ-TRASH-RECORD (#.(setq pwned t))]\n")
+      (should-not pwned)
+      ;; Chunk-split record with parentheses and brackets in filename
+      (let* ((rec '(:orig "/tmp/report (final)[1].pdf" :trash "/tmp/trash/report (final)[1].pdf" :info nil))
+             (wire (format "[DTQ-TRASH-RECORD %S]\n" rec))
+             (mid (/ (length wire) 2)))
+        (dtq--ingest-output trash-job (substring wire 0 mid))
+        (should (null (dtq-job-trashed-items trash-job)))
+        (dtq--ingest-output trash-job (substring wire mid))
+        (should (= (length (dtq-job-trashed-items trash-job)) 1))
+        (should (equal (plist-get (car (dtq-job-trashed-items trash-job)) :orig)
+                       "/tmp/report (final)[1].pdf"))))))
+
+(ert-deftest dtq-test-audit-multi-source-rclone-splits-and-compress-nil-preserved ()
+  "Multi-source rclone/container splits jobs (no dropped files) and :compress nil is respected."
+  (dtq-test--with-clean-state
+    (dtq-enqueue 'copy '("/tmp/a.txt" "/tmp/b.txt") "/rclone:gdrive:/dir/" :no-schedule t)
+    (should (= (length dtq--jobs) 2))
+    (should (equal (dtq-job-sources (nth 0 dtq--jobs)) '("/tmp/a.txt")))
+    (should (equal (dtq-job-sources (nth 1 dtq--jobs)) '("/tmp/b.txt")))
+    ;; Container move routes to tramp-worker so source is actually deleted
+    (let ((j-cmove (dtq--make-job :op 'move :sources '("/docker:web:/a") :dest "/tmp/out/")))
+      (should (eq (dtq-job-backend j-cmove) 'tramp-worker)))
+    ;; Explicit :compress nil disables compression even for remote rsync
+    (let* ((j-nocomp (dtq-enqueue 'copy '("/tmp/a") "/ssh:nas:/dir/" :compress nil :no-schedule t))
+           (cmd (dtq--build-rsync-command j-nocomp)))
+      (should-not (member "-z" cmd))
+      (should (member "-s" cmd)))))
+
+(ert-deftest dtq-test-audit-startup-recovery-idempotent-and-refresh-interactive ()
+  "dtq-recover-on-startup does not wipe live running jobs on repeat calls, and dtq--refresh-ui is interactive."
+  (dtq-test--with-clean-state
+    (let ((dtq--recovered-p nil))
+      (should (commandp #'dtq--refresh-ui))
+      (let ((j (dtq-enqueue 'copy '("/tmp/a") "/tmp/b" :no-schedule t)))
+        (setf (dtq-job-state j) 'running
+              (dtq-job-process j) 'fake-live-proc)
+        (setq dtq--recovered-p t)
+        ;; Second call must be a no-op and preserve live process slot
+        (dtq-recover-on-startup)
+        (should (eq (dtq-job-process (car dtq--jobs)) 'fake-live-proc))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
