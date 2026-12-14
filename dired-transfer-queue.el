@@ -386,6 +386,19 @@ moves, remote moves, and all copies are queued."
            (d-vec (dtq--dissect dest))
            (remote-vec (or d-vec s-vec)))
       (cond
+       ;; Fast argv must preserve identity and never interpret a remote
+       ;; localname as a daemon module or an option.
+       ((cl-some (lambda (path)
+                   (when-let* ((vec (dtq--dissect path)))
+                     (let ((method (tramp-file-name-method vec)))
+                       (or (tramp-file-name-domain vec)
+                           (and (dtq--ssh-method-p method)
+                                (string-match-p "\\`[:-]" (tramp-file-name-localname vec)))
+                           (and (dtq--rclone-method-p method)
+                                (or (tramp-file-name-user vec)
+                                    (tramp-file-name-port vec)))))))
+                 (cons dest sources))
+        'tramp-worker)
        ;; One rsync invocation has only one SSH identity and proxy chain.
        ((cl-some (lambda (path)
                    (or (not (equal (file-remote-p src) (file-remote-p path)))
@@ -915,6 +928,10 @@ never appear in `ps' argv or hit ARG_MAX."
                         (idx 0))
                    (pcase op
                      ('trash
+                      ;; This disposable worker must honor the configured bin;
+                      ;; native desktop handlers can move elsewhere invisibly.
+                      (when (fboundp 'system-move-file-to-trash)
+                        (fmakunbound 'system-move-file-to-trash))
                       (setq trash-directory tdir
                             delete-by-moving-to-trash t)
                       (dolist (src sources)
@@ -935,32 +952,39 @@ never appear in `ps' argv or hit ARG_MAX."
                           (unless source-id
                             (error "Cannot identify Trash or source"))
                           (make-directory files-dir t)
-                          (let ((before (directory-files files-dir t directory-files-no-dot-files-regexp t)))
-                            (move-file-to-trash orig)
+                          ;; Observe the actual unique target chosen by Emacs.
+                          ;; A cross-device rename changes both device and inode.
+                          (let ((dtq-rename (symbol-function 'rename-file))
+                                dtq-target dtq-id)
+                            (cl-letf (((symbol-function 'rename-file)
+                                       (lambda (from to &optional overwrite)
+                                         (prog1 (funcall dtq-rename from to overwrite)
+                                           (when (and (equal from orig)
+                                                      (equal (file-name-directory to)
+                                                             (file-name-as-directory files-dir)))
+                                             (setq dtq-target to
+                                                   dtq-id (file-attribute-file-identifier
+                                                           (file-attributes to))))))))
+                              (move-file-to-trash orig))
                             (when (or (file-exists-p orig) (file-symlink-p orig))
                               (error "Trash did not move the source"))
-                            (let* ((after (directory-files files-dir t directory-files-no-dot-files-regexp t))
-                                   (added (cl-set-difference after before :test #'string=))
-                                   (matches (cl-remove-if-not
-                                             (lambda (path)
-                                               (when-let* ((attrs (file-attributes path)))
-                                                 (equal source-id (file-attribute-file-identifier attrs))))
-                                             added)))
-                              (unless (= (length matches) 1)
-                                (error "Cannot identify moved Trash item"))
-                              (let ((print-escape-newlines t))
-                                (princ (format "[DTQ-TRASH-RECORD %S]\n"
-                                               (list :orig orig :trash (car matches)
-                                                     :info nil :file-id source-id))))))
+                            (unless (and dtq-target dtq-id)
+                              (error "Cannot identify moved Trash item"))
+                            (let ((print-escape-newlines t))
+                              (princ (format "[DTQ-TRASH-RECORD %S]\n"
+                                             (list :orig orig :trash dtq-target
+                                                   :info nil :file-id dtq-id)))))
                           (princ (format "[DTQ-PROGRESS %d%%]\n" (/ (* idx 100) total))))))
                      ('delete
                       (setq delete-by-moving-to-trash nil)
                       (dolist (src sources)
                         (setq idx (1+ idx))
-                        (when (or (file-exists-p src) (file-symlink-p src))
-                          (if (and (file-directory-p src) (not (file-symlink-p src)))
-                              (delete-directory src t nil)
-                            (delete-file src nil)))
+                        (if (or (file-exists-p src) (file-symlink-p src))
+                            (if (and (file-directory-p src) (not (file-symlink-p src)))
+                                (delete-directory src t nil)
+                              (delete-file src nil))
+                          (when (file-remote-p src)
+                            (error "Cannot verify remote source: %s" src)))
                         (princ (format "[DTQ-PROGRESS %d%%]\n" (/ (* idx 100) total)))))
                      ('undo
                       (setq delete-by-moving-to-trash nil)
@@ -1120,9 +1144,17 @@ never appear in `ps' argv or hit ARG_MAX."
   (or (dtq--tramp-p (dtq-job-dest job))
       (cl-some #'dtq--tramp-p (dtq-job-sources job))))
 
+(defun dtq--probe-route-valid-p (job)
+  "Return non-nil if JOB still supports its preferred fast route."
+  (condition-case nil
+      (progn
+        (dtq--check-fast-route job (dtq-job-preferred-backend job))
+        t)
+    (user-error nil)))
+
 (defun dtq--fast-backend-ready-p (job)
   "Probe whether JOB's `preferred-backend' (`rsync'/`rclone') is reachable again."
-  (pcase (dtq-job-preferred-backend job)
+  (pcase (and (dtq--probe-route-valid-p job) (dtq-job-preferred-backend job))
     ('rsync
      (when (executable-find dtq-rsync-program)
        (if-let* ((vec (or (dtq--dissect (dtq-job-dest job))
@@ -1162,7 +1194,8 @@ never appear in `ps' argv or hit ARG_MAX."
   "Asynchronously probe JOB's `preferred-backend' without blocking Emacs UI."
   (when (and (eq (dtq-job-backend job) 'tramp-worker)
              (memq (dtq-job-preferred-backend job) '(rsync rclone))
-             (<= (dtq-job-fallback-count job) 1))
+             (<= (dtq-job-fallback-count job) 1)
+             (dtq--probe-route-valid-p job))
     (setf (dtq-job-last-probe-at job) (float-time))
     (let* ((vec (or (dtq--dissect (dtq-job-dest job))
                     (dtq--dissect (car (dtq-job-sources job)))))
@@ -1492,6 +1525,10 @@ never appear in `ps' argv or hit ARG_MAX."
 (defun dtq--deserialize-job (plist)
   "Reconstruct a `dtq-job' from persisted PLIST."
   (unless (and (stringp (plist-get plist :id))
+               (memq (plist-get plist :state)
+                     '(queued running paused resumable auth-required failed done cancelled))
+               (let ((pid (plist-get plist :pid)))
+                 (or (null pid) (and (integerp pid) (> pid 0))))
                (memq (plist-get plist :conflict-policy) '(overwrite update skip backup))
                (memq (plist-get plist :op) '(copy move delete trash undo))
                (consp (plist-get plist :sources))
@@ -1509,7 +1546,7 @@ never appear in `ps' argv or hit ARG_MAX."
    :machine-key (or (plist-get plist :machine-key) "local")
    :backend (or (plist-get plist :backend) 'rsync)
    :preferred-backend (or (plist-get plist :preferred-backend) (plist-get plist :backend) 'rsync)
-   :state (or (plist-get plist :state) 'queued)
+   :state (plist-get plist :state)
    :conflict-policy (plist-get plist :conflict-policy)
    :verify-checksum (plist-get plist :verify-checksum)
    :compress (if (plist-member plist :compress) (plist-get plist :compress) 'auto)
@@ -1538,6 +1575,7 @@ never appear in `ps' argv or hit ARG_MAX."
                                (changed nil))
                            (dolist (job dtq--jobs)
                              (when (and (eq (dtq-job-state job) 'running)
+                                        (dtq-job-pid job)
                                         (null (dtq-job-process job)))
                                (if (dtq--pid-alive-p (dtq-job-pid job))
                                    (setq still-orphan t)
@@ -1599,7 +1637,18 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
                                 (plist-member data :jobs)
                                 (proper-list-p (plist-get data :jobs)))
                            (mapcar #'dtq--deserialize-job (plist-get data :jobs))
-                         (error "Unsupported or malformed DTQ state"))))
+                         (error "Unsupported or malformed DTQ state")))
+                 (ownership (make-hash-table :test #'equal)))
+            ;; Never publish a partially checked queue if a PID probe fails.
+            (dolist (job jobs)
+              (let ((id (dtq-job-id job)))
+                (when (gethash id ownership)
+                  (error "Duplicate saved transfer ID: %s" id))
+                (puthash id (if (and (dtq-job-pid job)
+                                     (not (memq (dtq-job-state job) '(done cancelled)))
+                                     (dtq--pid-alive-p (dtq-job-pid job)))
+                                'live 'inactive)
+                         ownership)))
             (setq dtq--id-counter (max dtq--id-counter (or (plist-get data :id-counter) 0))
                   dtq--staging-files (or (plist-get data :staging) nil)
                   dtq--undo-stack (or (plist-get data :undo-stack) nil)
@@ -1612,7 +1661,7 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
                   (dtq--push-undo-batch (reverse (dtq-job-trashed-items job)))
                   (setf (dtq-job-trashed-items job) nil))
                 (setf (dtq-job-state job) 'running)
-                (if (dtq--pid-alive-p (dtq-job-pid job))
+                (if (eq (gethash (dtq-job-id job) ownership) 'live)
                     (progn
                       (setq has-orphan t)
                       (setf (dtq-job-last-error job)
@@ -1651,9 +1700,16 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
 
 ;;; Queue Public Operations
 
+(defun dtq--check-trash-sources (files)
+  "Reject the entire FILES selection if Trash cannot handle remote items."
+  (when (cl-some #'dtq--tramp-p (ensure-list files))
+    (user-error "Remote Trash unsupported; select local files or explicitly disable Trash")))
+
 (cl-defun dtq-enqueue (op sources dest &key conflict-policy verify-checksum (compress 'auto) undo-batch no-schedule)
   "Enqueue transfer/FS job(s) for OP (`copy'/`move'/`trash'/`delete'/`undo').
 Splits multi-source `rclone'/`container' or mixed-endpoint jobs automatically."
+  (when (eq op 'trash)
+    (dtq--check-trash-sources sources))
   (let* ((src-list (if (listp sources) sources (list sources)))
          (first-backend (dtq--classify-backend src-list dest op))
          (mixed-endpoints (> (length (cl-remove-duplicates
@@ -1889,11 +1945,9 @@ Same-machine, same-volume local renames execute immediately via ORIG-FN."
 
 (defun dtq--queue-delete-files (files &optional marker-char)
   "Confirm and enqueue FILES as a `trash' or permanent `delete' job."
-  (let* ((any-remote (cl-some #'dtq--tramp-p files))
-         (use-trash (and delete-by-moving-to-trash
-                         (not (and any-remote
-                                   (bound-and-true-p
-                                    remote-file-name-inhibit-delete-by-moving-to-trash)))))
+  (when delete-by-moving-to-trash
+    (dtq--check-trash-sources files))
+  (let* ((use-trash delete-by-moving-to-trash)
          (op (if use-trash 'trash 'delete))
          (verb (if use-trash "Move to Trash" "Permanently DELETE"))
          (prompt (format "[DTQ] %s %d item(s) (%s)? "
