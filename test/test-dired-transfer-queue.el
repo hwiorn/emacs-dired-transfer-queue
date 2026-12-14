@@ -63,6 +63,32 @@
                              (insert-file-contents target)
                              (buffer-string)))))))
 
+(ert-deftest dtq-rsync-backup-preserves-generations ()
+  (skip-unless (executable-find dtq-rsync-program))
+  (dtq-test--with-clean-state
+    (let* ((dtq--rsync-supports-info-progress2 'unknown)
+           (src (expand-file-name "item" tmp-dir))
+           (dir (expand-file-name "out/" tmp-dir))
+           (target (expand-file-name "item" dir))
+           (job (dtq--make-job :sources (list src) :dest dir :conflict-policy 'backup)))
+      (make-directory dir)
+      (write-region "a" nil (concat target "~") nil 'silent)
+      (write-region "bb" nil target nil 'silent)
+      (dolist (data '("ccc" "dddd"))
+        (write-region data nil src nil 'silent)
+        (let ((cmd (dtq--build-command job)))
+          (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))))
+      (should (equal "dddd" (with-temp-buffer
+                              (insert-file-contents target)
+                              (buffer-string))))
+      (should (equal '("a" "bb" "ccc")
+                     (sort (mapcar (lambda (path)
+                                     (with-temp-buffer
+                                       (insert-file-contents path)
+                                       (buffer-string)))
+                                   (directory-files dir t "^item.+"))
+                           #'string<))))))
+
 (ert-deftest dtq-six-rsync-overwrite-copy ()
   (skip-unless (executable-find dtq-rsync-program))
   (dtq-test--overwrite-copy nil))

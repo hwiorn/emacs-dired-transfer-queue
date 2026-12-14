@@ -819,7 +819,9 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
     (pcase (dtq-job-conflict-policy job)
       ('update (setq args (append args '("-u"))))
       ('skip   (setq args (append args '("--ignore-existing"))))
-      ('backup (setq args (append args '("-b")))))
+      ;; The default "~" suffix silently replaces an earlier backup on retry.
+      ('backup (setq args (append args (list "-b" (format-time-string
+                                                   "--suffix=.dtq-%s%N~"))))))
     ;; Size and mtime alone cannot establish that overwrite is complete.
     (when (or moving (dtq-job-verify-checksum job)
               (and (eq (dtq-job-conflict-policy job) 'overwrite)

@@ -2,6 +2,7 @@ rule SafeTransfer {
   when: transfer requested
   ensures: unsupported routes fail closed or use a compatible worker
   ensures: default overwrite copies replace differing content even with equal size and mtime
+  ensures: repeated rsync backup transfers preserve earlier backup generations
 }
 rule SafeTrash {
   when: trash or undo requested
