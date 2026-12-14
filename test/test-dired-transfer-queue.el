@@ -829,5 +829,18 @@
           (should-not (file-exists-p script)))
       (delete-directory user-emacs-directory t))))
 
+(ert-deftest dtq-second-invalid-conflict-policy-never-launches ()
+  (dtq-test--with-clean-state
+    (let ((dtq--recovered-p nil) (dtq-auto-resume-on-startup t)
+          (job (dtq-enqueue 'copy '("/tmp/a") "/tmp/b" :no-schedule t))
+          launched)
+      (setf (dtq-job-conflict-policy job) 'invalid)
+      (dtq-save-state)
+      (setq dtq--jobs nil)
+      (cl-letf (((symbol-function 'dtq--start-job) (lambda (_) (setq launched t))))
+        (dtq-recover-on-startup)
+        (should-not launched)
+        (should-not dtq--jobs)))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

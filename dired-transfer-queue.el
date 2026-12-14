@@ -1488,6 +1488,7 @@ never appear in `ps' argv or hit ARG_MAX."
 (defun dtq--deserialize-job (plist)
   "Reconstruct a `dtq-job' from persisted PLIST."
   (unless (and (stringp (plist-get plist :id))
+               (memq (plist-get plist :conflict-policy) '(overwrite update skip backup))
                (memq (plist-get plist :op) '(copy move delete trash undo))
                (consp (plist-get plist :sources))
                (cl-every #'stringp (plist-get plist :sources))
@@ -1504,7 +1505,7 @@ never appear in `ps' argv or hit ARG_MAX."
    :backend (or (plist-get plist :backend) 'rsync)
    :preferred-backend (or (plist-get plist :preferred-backend) (plist-get plist :backend) 'rsync)
    :state (or (plist-get plist :state) 'queued)
-   :conflict-policy (or (plist-get plist :conflict-policy) dtq-default-conflict-policy)
+   :conflict-policy (plist-get plist :conflict-policy)
    :verify-checksum (plist-get plist :verify-checksum)
    :compress (if (plist-member plist :compress) (plist-get plist :compress) 'auto)
    :progress-pct (or (plist-get plist :progress-pct) 0)
