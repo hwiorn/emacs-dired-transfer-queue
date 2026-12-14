@@ -195,6 +195,7 @@ safely replaces modified files."
   (last-error nil :type (or null string))
   (pid nil :type (or null integer))
   (process nil)                            ; live process object (never persisted)
+  (setup-generation 0 :type integer)       ; process-local rclone preparation attempt
   (retry-timer nil)                        ; backoff timer (never persisted)
   (log-buffer nil :type (or null string))
   (created-at 0.0 :type number)
@@ -1457,8 +1458,11 @@ never appear in `ps' argv or hit ARG_MAX."
           (with-current-buffer buf
             (when (and (derived-mode-p 'dired-mode) default-directory)
               (let* ((remote (dtq--tramp-p default-directory))
-                     (key (dtq--normalize-dir-key default-directory)))
-                (when (and (member key dirs)
+                     (root (dtq--normalize-dir-key default-directory))
+                     (key (if (member root dirs) root
+                            (cl-find-if (lambda (dir) (assoc dir dired-subdir-alist))
+                                        dirs))))
+                (when (and key
                            (or (not remote) dtq-auto-revert-remote-dired))
                   (when (eq (while-no-input
                               (condition-case err
@@ -1614,19 +1618,21 @@ never appear in `ps' argv or hit ARG_MAX."
 (defun dtq--start-job (job)
   "Prepare the subprocess environment for JOB."
   (if (eq (dtq-job-backend job) 'rclone)
-      (dtq--prepare-rclone
-       job
-       (lambda (env failure)
-         (when (and (memq job dtq--jobs) (eq (dtq-job-state job) 'running)
-                    (not (dtq-job-process job)))
-           (condition-case err
-               (if failure (signal (car failure) (cdr failure))
-                 (dtq--launch-job job env))
-             ((error quit)
-              (setf (dtq-job-state job) 'failed
-                    (dtq-job-last-error job) (error-message-string err))
-              (dtq-save-state)
-              (dtq--schedule))))))
+      (let ((generation (cl-incf (dtq-job-setup-generation job))))
+        (dtq--prepare-rclone
+         job
+         (lambda (env failure)
+           (when (and (= generation (dtq-job-setup-generation job))
+                      (memq job dtq--jobs) (eq (dtq-job-state job) 'running)
+                      (not (dtq-job-process job)))
+             (condition-case err
+                 (if failure (signal (car failure) (cdr failure))
+                   (dtq--launch-job job env))
+               ((error quit)
+                (setf (dtq-job-state job) 'failed
+                      (dtq-job-last-error job) (error-message-string err))
+                (dtq-save-state)
+                (dtq--schedule)))))))
     (dtq--launch-job job (dtq--process-environment-for-job job))))
 
 (defun dtq--launch-job (job environment)

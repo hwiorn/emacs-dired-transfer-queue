@@ -1606,5 +1606,38 @@
           (should (eq (dtq-job-state job) 'cancelled)))))))
 
 
+(ert-deftest dtq-resumed-rclone-ignores-stale-preparation ()
+  (dtq-test--with-clean-state
+    (let (callbacks launches)
+      (cl-letf (((symbol-function 'dtq--prepare-rclone)
+                 (lambda (_ callback) (push callback callbacks)))
+                ((symbol-function 'dtq--launch-job)
+                 (lambda (_ env) (push env launches))))
+        (let ((job (dtq-enqueue 'copy '("/tmp/a") "/rclone:demo:/out/")))
+          (dtq-pause-job job)
+          (dtq-resume-job job)
+          (should (= 2 (length callbacks)))
+          (funcall (cadr callbacks) nil '(error "Old lookup failed"))
+          (should (eq 'running (dtq-job-state job)))
+          (funcall (car callbacks) '("CURRENT=1") nil)
+          (should (equal launches '(("CURRENT=1")))))))))
+
+(ert-deftest dtq-refreshes-inserted-dired-subdirectory ()
+  (dtq-test--with-clean-state
+    (let* ((sub (expand-file-name "sub/" tmp-dir))
+           (file (expand-file-name "new" sub))
+           (dtq--pending-revert-dirs (list sub))
+           (dtq--revert-timer nil))
+      (make-directory sub)
+      (let ((buf (dired-noselect tmp-dir)))
+        (unwind-protect
+            (with-current-buffer buf
+              (dired-maybe-insert-subdir sub)
+              (write-region "new" nil file nil 'silent)
+              (should-not (dired-goto-file file))
+              (dtq--flush-pending-reverts)
+              (should (dired-goto-file file)))
+          (kill-buffer buf))))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
