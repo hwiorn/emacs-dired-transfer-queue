@@ -1227,5 +1227,29 @@
         (dtq-recover-on-startup)
         (should (eq 'resumable (dtq-job-state (car dtq--jobs))))))))
 
+(ert-deftest dtq-four-undo-partial-retry ()
+  (dtq-test--with-clean-state
+    (let* ((user-emacs-directory tmp-dir)
+           (a (expand-file-name "a" tmp-dir))
+           (b (expand-file-name "b" tmp-dir))
+           (batch (mapcar (lambda (orig)
+                            (let ((trash (make-temp-file orig)))
+                              (list :orig orig :trash trash
+                                    :file-id (file-attribute-file-identifier
+                                              (file-attributes trash)))))
+                          (list a b)))
+           (job (dtq-enqueue 'undo (list a b) nil :undo-batch batch :no-schedule t)))
+      (with-temp-file b (insert "occupied"))
+      (cl-labels ((run ()
+                    (let ((cmd (dtq--build-tramp-worker-command job)))
+                      (with-temp-buffer
+                        (prog1 (apply #'call-process (car cmd) nil t nil (cdr cmd))
+                          (dtq--ingest-output job (buffer-string) t))))))
+        (should-not (zerop (run)))
+        (should (file-exists-p a))
+        (delete-file b)
+        (should (zerop (run)))
+        (should (file-exists-p b))))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

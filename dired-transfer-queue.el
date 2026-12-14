@@ -1012,7 +1012,8 @@ never appear in `ps' argv or hit ARG_MAX."
                             (error "Unverified Trash identity; restore manually: %s" trashed))
                           (when (and parent (not (file-directory-p parent)))
                             (make-directory parent t))
-                          (rename-file trashed orig nil))
+                          (rename-file trashed orig nil)
+                          (princ "[DTQ-RESTORED]\n"))
                         (princ (format "[DTQ-PROGRESS %d%%]\n" (/ (* idx 100) total)))))
                      (_
                       (let ((dest-is-dir (or (file-directory-p dest)
@@ -1065,6 +1066,13 @@ never appear in `ps' argv or hit ARG_MAX."
 
 (defun dtq--parse-progress-line (job line)
   "Update JOB progress and trash records from a single complete output LINE."
+  ;; The worker restores in order.  Retry only the unacknowledged suffix.
+  (when (and (eq (dtq-job-backend job) 'tramp-worker)
+             (eq (dtq-job-op job) 'undo)
+             (equal line "[DTQ-RESTORED]")
+             (dtq-job-undo-batch job))
+    (pop (dtq-job-undo-batch job))
+    (dtq-save-state))
   (when (and (eq (dtq-job-backend job) 'tramp-worker)
              (eq (dtq-job-op job) 'trash)
              (string-match "\\`\\[DTQ-TRASH-RECORD \\((.*)\\)\\]\\'" line))
