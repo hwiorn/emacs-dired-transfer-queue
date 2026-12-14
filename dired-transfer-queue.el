@@ -204,6 +204,7 @@ Disabled by default so `'overwrite' safely replaces modified files."
   (trashed-items nil :type list)
   (partial-line "" :type string)
   (fallback-count 0 :type integer)
+  (attempted nil)                         ; recovered jobs are never fresh
   (worker-script nil :type (or null string)))
 
 ;;; Internal State
@@ -1231,7 +1232,8 @@ never appear in `ps' argv or hit ARG_MAX."
         (when (and (not (dtq--machine-auth-blocked-p mkey))
                    (< (dtq--running-count mkey) (dtq--machine-limit mkey)))
           ;; Reserve the slot before credential lookup can dispatch sentinels.
-          (setf (dtq-job-state job) 'running)
+          (setf (dtq-job-state job) 'running
+                (dtq-job-attempted job) t)
           (condition-case err
               (progn
                 ;; If previously demoted to tramp-worker, probe asynchronously without blocking UI
@@ -1499,6 +1501,7 @@ never appear in `ps' argv or hit ARG_MAX."
     (error "Invalid saved transfer"))
   (dtq-job--create
    :id (plist-get plist :id)
+   :attempted t
    :op (or (plist-get plist :op) 'copy)
    :sources (plist-get plist :sources)
    :dest (plist-get plist :dest)
@@ -2120,10 +2123,11 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
 (defun dtq-ui--check-detachable (job)
   "Reject replay, untracked trash operations and transfers with a worker."
   (unless (and (memq (dtq-job-op job) '(copy move))
+               (not (dtq-job-attempted job))
                (memq (dtq-job-state job) '(queued paused))
                (not (dtq-job-pid job))
                (not (dtq-job-process job)))
-    (user-error "Only idle queued or paused copies and moves can be detached")))
+    (user-error "Only new, never-started copies and moves can be detached")))
 
 (defun dtq-ui-handoff-detached-at-point ()
   "Hand off an idle transfer at point to a detached `vtermrs' session."

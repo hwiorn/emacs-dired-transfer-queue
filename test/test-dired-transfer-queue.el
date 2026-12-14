@@ -852,5 +852,15 @@
                      (list :orig "/tmp/a" :trash "/tmp/bin/a" :info nil :file-id id)))
         (should (equal id (plist-get (car (dtq-job-trashed-items job)) :file-id)))))))
 
+(ert-deftest dtq-detach-rejects-recovered-and-retried-moves ()
+  (dtq-test--with-clean-state
+    (let ((job (dtq-enqueue 'move '("/tmp/a") "/tmp/b" :no-schedule t)))
+      (cl-letf (((symbol-function 'dtq--start-job) #'ignore))
+        (dtq--schedule))
+      (setf (dtq-job-state job) 'queued)
+      (should-error (dtq-ui--check-detachable job) :type 'user-error)
+      (should-error (dtq-ui--check-detachable
+                     (dtq--deserialize-job (dtq--serialize-job job))) :type 'user-error))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
