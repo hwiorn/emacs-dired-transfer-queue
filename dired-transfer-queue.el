@@ -220,7 +220,7 @@ Disabled by default so `'overwrite' safely replaces modified files."
   "List of staged source files collected across Dired buffers.")
 
 (defcustom dtq-undo-max-entries 100
-  "Maximum number of trashed batches persisted in `dtq--undo-stack'."
+  "Maximum number of batches in `dtq--undo-stack'.  Zero disables new records."
   :type 'integer
   :group 'dired-transfer-queue)
 
@@ -228,7 +228,10 @@ Disabled by default so `'overwrite' safely replaces modified files."
   "Crash-persisted stack of trashed batches for queued Undo.")
 
 (defvar dtq--recovered-p nil
-  "Non-nil once `dtq-recover-on-startup' has run in this Emacs session.")
+  "Non-nil once `dtq-recover-on-startup' has succeeded in this Emacs session.")
+
+(defvar dtq--unread-state-files nil
+  "State files protected against writes until successfully reloaded.")
 
 (defvar dtq--rclone-env-cache (make-hash-table :test 'equal)
   "TTL cache mapping rclone remote names to `(timestamp . env-list)'.")
@@ -459,9 +462,13 @@ moves, remote moves, and all copies are queued."
   (let* ((op (or (plist-get args :op) 'copy))
          (sources (plist-get args :sources))
          (dest (plist-get args :dest))
-         (backend (or (plist-get args :backend)
-                      (dtq--classify-backend sources dest op)))
-         (preferred (or (plist-get args :preferred-backend) backend))
+         (policy (or (plist-get args :conflict-policy) dtq-default-conflict-policy))
+         (route (or (plist-get args :backend) (dtq--classify-backend sources dest op)))
+         ;; rclone move --update removes even sources skipped for newer targets.
+         (worker-only (and (eq op 'move) (eq policy 'update)
+                           (or (eq route 'rclone) (eq (plist-get args :preferred-backend) 'rclone))))
+         (backend (if worker-only 'tramp-worker route))
+         (preferred (if worker-only 'tramp-worker (or (plist-get args :preferred-backend) backend)))
          (mkey (or (plist-get args :machine-key)
                    (dtq--machine-key-for sources dest)))
          (now (float-time)))
@@ -474,7 +481,7 @@ moves, remote moves, and all copies are queued."
      :backend backend
      :preferred-backend preferred
      :state (or (plist-get args :state) 'queued)
-     :conflict-policy (or (plist-get args :conflict-policy) dtq-default-conflict-policy)
+     :conflict-policy policy
      :verify-checksum (plist-get args :verify-checksum)
      :compress (if (plist-member args :compress) (plist-get args :compress) 'auto)
      :max-retries (or (plist-get args :max-retries) dtq-default-max-retries)
@@ -787,6 +794,8 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
   "Build argv list for Tier 1 `rsync' execution of JOB."
   (dtq--check-fast-route job 'rsync)
   (let* ((gnu-v3 (dtq--rsync-supports-info-progress2-p))
+         (moving (eq (dtq-job-op job) 'move))
+         (append-verify (and gnu-v3 dtq-rsync-use-append-verify (not moving)))
          (remote-vec (or (dtq--dissect (dtq-job-dest job))
                          (dtq--dissect (car (dtq-job-sources job)))))
          (protect-args (and remote-vec gnu-v3))
@@ -795,11 +804,11 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
                      "--partial"
                      "--human-readable")))
     ;; --append-verify implies --inplace, incompatible with --partial-dir.
-    (unless (and gnu-v3 dtq-rsync-use-append-verify)
+    (unless append-verify
       (setq args (append args '("--partial-dir=.rsync-partial"))))
     (if gnu-v3
         (progn
-          (when dtq-rsync-use-append-verify
+          (when append-verify
             (setq args (append args '("--append-verify"))))
           (setq args (append args '("--info=progress2"))))
       (setq args (append args '("--progress"))))
@@ -811,9 +820,10 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
       ('update (setq args (append args '("-u"))))
       ('skip   (setq args (append args '("--ignore-existing"))))
       ('backup (setq args (append args '("-b")))))
-    (when (dtq-job-verify-checksum job)
+    ;; --remove-source-files can unlink a quick-check match without copying.
+    (when (or moving (dtq-job-verify-checksum job))
       (setq args (append args '("-c"))))
-    (when (eq (dtq-job-op job) 'move)
+    (when moving
       (setq args (append args '("--remove-source-files"))))
     (when remote-vec
       (setq args (append args (list "-e" (dtq--build-ssh-transport remote-vec)))))
@@ -837,25 +847,33 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
 (defun dtq--build-rclone-command (job)
   "Build argv list for Tier 2 `rclone' execution of JOB."
   (dtq--check-fast-route job 'rclone)
-  (unless (memq (dtq-job-conflict-policy job) '(overwrite update skip))
+  (unless (memq (dtq-job-conflict-policy job)
+                (if (eq (dtq-job-op job) 'move) '(overwrite skip) '(overwrite update skip)))
     (user-error "Unsupported rclone conflict policy: %s" (dtq-job-conflict-policy job)))
   (dtq--rclone-remotes-in-job job)
   (let* ((src (car (dtq-job-sources job)))
          (dst (dtq-job-dest job))
-         (subcmd (if (eq (dtq-job-op job) 'move) "move" "copy"))
+         (moving (eq (dtq-job-op job) 'move))
+         (remote (dtq--dissect src))
+         (base (file-name-nondirectory
+                (directory-file-name (if remote (tramp-file-name-localname remote) src))))
+         ;; Explicit targets preserve both files and directory names without
+         ;; synchronously querying a remote source's type.
+         (explicit (and remote (not (string-empty-p base))))
+         (subcmd (concat (if moving "move" "copy") (if explicit "to" "")))
          (args (list dtq-rclone-program subcmd "--progress" "--stats=1s"))
          (src-ep (dtq--format-rclone-endpoint src))
          (dst-ep (dtq--format-rclone-endpoint dst)))
-    (when (eq (dtq-job-op job) 'move)
+    (when (and moving (not explicit))
       (setq args (append args '("--delete-empty-src-dirs"))))
-    (when (and (not (dtq--tramp-p src))
-               (file-directory-p src)
-               (not (file-symlink-p src)))
-      (let ((base (file-name-nondirectory (directory-file-name src))))
-        (setq dst-ep (if (member (tramp-file-name-localname (dtq--dissect dst)) '("" "/"))
+    (when (or explicit (and (not remote) (file-directory-p src) (not (file-symlink-p src))))
+      (let ((dest-vec (dtq--dissect dst)))
+        (setq dst-ep (if (and dest-vec (member (tramp-file-name-localname dest-vec) '("" "/")))
                          (concat dst-ep base)
                        (concat (string-remove-suffix "/" dst-ep) "/" base)))))
     (pcase (dtq-job-conflict-policy job)
+      ;; Even --checksum falls back to size alone on hashless backends.
+      ('overwrite (when moving (setq args (append args '("--ignore-times")))))
       ('update (setq args (append args '("--update"))))
       ('skip   (setq args (append args '("--ignore-existing")))))
     (when (dtq-job-verify-checksum job)
@@ -1351,7 +1369,7 @@ never appear in `ps' argv or hit ARG_MAX."
 
 (defun dtq--push-undo-batch (items)
   "Push trashed ITEMS batch onto `dtq--undo-stack' and sync `my/trash-undo-stack'."
-  (when items
+  (when (and items (> dtq-undo-max-entries 0))
     (push items dtq--undo-stack)
     (when (> (length dtq--undo-stack) dtq-undo-max-entries)
       (setcdr (nthcdr (1- dtq-undo-max-entries) dtq--undo-stack) nil))
@@ -1460,7 +1478,13 @@ never appear in `ps' argv or hit ARG_MAX."
     (setf (dtq-job-state job) 'failed
           (dtq-job-last-error job)
           (format "Exited %d: %s" exit-code (string-trim (or err-text ""))))))
-  (dtq-save-state)
+  (dtq--checkpoint-and-schedule))
+
+(defun dtq--checkpoint-and-schedule ()
+  "Report checkpoint errors without stranding the queue after a slot frees."
+  (condition-case err
+      (dtq-save-state)
+    (error (message "[DTQ] Checkpoint failed: %s" (error-message-string err))))
   (dtq--schedule))
 
 (defun dtq--schedule-ui-refresh ()
@@ -1489,6 +1513,8 @@ never appear in `ps' argv or hit ARG_MAX."
   (let* ((cmd (dtq--build-command job))
          (log-name (format " *dtq-log-%s*" (dtq-job-id job)))
          (log-buf (get-buffer-create log-name))
+         ;; The visible log also contains commands and previous attempts.
+         (attempt-tail "")
          (process-environment (dtq--process-environment-for-job job)))
     ;; Credential helpers can yield to timers and interactive cancellation.
     (unless (and (eq (dtq-job-state job) 'running)
@@ -1512,6 +1538,9 @@ never appear in `ps' argv or hit ARG_MAX."
                      :noquery t
                      :filter
                      (lambda (p chunk)
+                       (setq attempt-tail (concat attempt-tail chunk))
+                       (when (> (length attempt-tail) 600)
+                         (setq attempt-tail (substring attempt-tail -600)))
                        (dtq--append-log-bounded (process-buffer p) chunk)
                        (dtq--ingest-output job chunk nil)
                        (dtq--schedule-ui-refresh))
@@ -1524,13 +1553,8 @@ never appear in `ps' argv or hit ARG_MAX."
                            (error
                             (message "[DTQ] Final output for %s: %s"
                                      (dtq-job-id job) (error-message-string err))))
-                         (let* ((code (process-exit-status p))
-                                (tail (when (buffer-live-p (process-buffer p))
-                                        (with-current-buffer (process-buffer p)
-                                          (buffer-substring-no-properties
-                                           (max (point-min) (- (point-max) 600))
-                                           (point-max))))))
-                           (dtq--handle-job-exit job code tail)))))))
+                         (dtq--handle-job-exit job (process-exit-status p)
+                                               attempt-tail))))))
           (setf (dtq-job-process job) proc
                 (dtq-job-pid job) (process-id proc)
                 (dtq-job-log-buffer job) log-name
@@ -1648,12 +1672,13 @@ never appear in `ps' argv or hit ARG_MAX."
                                (cancel-timer dtq--orphan-watchdog-timer)
                                (setq dtq--orphan-watchdog-timer nil)))
                            (when changed
-                             (dtq-save-state)
-                             (dtq--schedule))))))))
+                             (dtq--checkpoint-and-schedule))))))))
 
 (defun dtq-save-state ()
   "Atomically persist queue state to `dtq-state-file' with 0600 permissions."
   (when dtq-state-file
+    (when (member (expand-file-name dtq-state-file) dtq--unread-state-files)
+      (user-error "Reload %s successfully before saving" dtq-state-file))
     (let* ((dir (file-name-directory dtq-state-file))
            (data (list :version 1
                        :id-counter dtq--id-counter
@@ -1677,14 +1702,17 @@ never appear in `ps' argv or hit ARG_MAX."
 
 (defun dtq-load-state ()
   "Load persisted queue state from `dtq-state-file' and recover crashed jobs.
-Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
+Return the number of interrupted RUNNING jobs recovered, or nil on failure."
   (when (cl-some (lambda (job)
                    (or (dtq-job-process job) (dtq-job-retry-timer job)
                        (eq (dtq-job-state job) 'running)))
                  dtq--jobs)
     (user-error "Cannot reload an active transfer queue"))
-  (let ((recovered 0)
+  (let ((file (and dtq-state-file (expand-file-name dtq-state-file)))
+        (recovered 0)
         (has-orphan nil))
+    (when (and file (not (file-exists-p file)))
+      (setq dtq--unread-state-files (delete file dtq--unread-state-files)))
     (when (and dtq-state-file
                (file-exists-p dtq-state-file)
                (not (file-symlink-p dtq-state-file)))
@@ -1741,9 +1769,15 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
                   (setq recovered (1+ recovered)))))
             (when has-orphan
               (dtq--start-orphan-watchdog))
+            (setq dtq--unread-state-files (delete file dtq--unread-state-files))
             (when (or has-orphan (> recovered 0))
-              (dtq-save-state)))
+              (condition-case save-error
+                  (dtq-save-state)
+                (error (message "[DTQ] Recovery checkpoint failed: %s"
+                                (error-message-string save-error))))))
         (error
+         (cl-pushnew file dtq--unread-state-files :test #'equal)
+         (setq recovered nil)
          (message "[DTQ] Warning: failed to load state file %s: %s"
                   dtq-state-file (error-message-string err)))))
     (dtq--update-mode-line)
@@ -1753,9 +1787,8 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
 (defun dtq-recover-on-startup ()
   "Recover persisted transfer jobs once per Emacs session."
   (interactive)
-  (unless dtq--recovered-p
+  (when (and (not dtq--recovered-p) (dtq-load-state))
     (setq dtq--recovered-p t)
-    (dtq-load-state)
     (dolist (job dtq--jobs)
       (when (memq (dtq-job-state job) '(queued resumable))
         (setf (dtq-job-state job)
@@ -1990,7 +2023,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
     (let* ((files (dired-get-marked-files nil arg))
            (dest (dtq--prompt-dest 'copy files)))
       (dtq-enqueue 'copy files dest)
-      (dired-unmark-all-files dired-marker-char)
+      (unless arg (dired-unmark-all-files dired-marker-char))
       (message "[DTQ] Queued copy of %d item(s) -> %s" (length files) dest))))
 
 (defun dtq--around-dired-do-rename (orig-fn &optional arg)
@@ -2004,7 +2037,7 @@ Same-machine, same-volume local renames execute immediately via ORIG-FN."
       (if (dtq--should-queue-op-p 'move files dest)
           (progn
             (dtq-enqueue 'move files dest)
-            (dired-unmark-all-files dired-marker-char)
+            (unless arg (dired-unmark-all-files dired-marker-char))
             (message "[DTQ] Queued move of %d item(s) -> %s" (length files) dest))
         ;; Delegate same-volume local rename to Dired so visiting buffers update cleanly
         (let ((target (if (file-directory-p dest)
@@ -2013,8 +2046,9 @@ Same-machine, same-volume local renames execute immediately via ORIG-FN."
           (dired-rename-file (car files) target 1)
           (dired-revert))))))
 
-(defun dtq--queue-delete-files (files &optional marker-char)
-  "Confirm and enqueue FILES as a `trash' or permanent `delete' job."
+(defun dtq--queue-delete-files (files &optional marker-char keep-marks)
+  "Confirm and enqueue FILES as a `trash' or permanent `delete' job.
+Clear MARKER-CHAR marks after enqueue unless KEEP-MARKS is non-nil."
   (when delete-by-moving-to-trash
     (dtq--check-trash-sources files))
   (let* ((use-trash delete-by-moving-to-trash)
@@ -2030,7 +2064,8 @@ Same-machine, same-volume local renames execute immediately via ORIG-FN."
                     (or (and (boundp 'trash-directory) trash-directory)
                         (when (eq system-type 'darwin) (expand-file-name "~/.Trash"))))))
         (dtq-enqueue op files tdir)
-        (dired-unmark-all-files (or marker-char dired-marker-char))
+        (unless keep-marks
+          (dired-unmark-all-files (or marker-char dired-marker-char)))
         (message "[DTQ] Queued %s of %d item(s)." op (length files))))))
 
 (defun dtq--around-dired-do-delete (orig-fn &optional arg)
@@ -2039,11 +2074,13 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
   (if (or (not (bound-and-true-p dired-transfer-queue-mode))
           (equal arg '(16)))
       (funcall orig-fn (unless (equal arg '(16)) arg))
-    (dtq--queue-delete-files (dired-get-marked-files nil arg) dired-marker-char)))
+    (dtq--queue-delete-files (dired-get-marked-files nil arg) dired-marker-char arg)))
 
 (defun dtq--around-dired-do-flagged-delete (orig-fn &optional nomessage)
   "Intercept `dired-do-flagged-delete' (`x') to route `D'-flagged files via DTQ."
-  (if (not (bound-and-true-p dired-transfer-queue-mode))
+  ;; Unlike C/R/D, x does not pass the prefix as a function argument.
+  (if (or (not (bound-and-true-p dired-transfer-queue-mode))
+          (equal current-prefix-arg '(16)))
       (funcall orig-fn nomessage)
     (let* ((dired-marker-char dired-del-marker)
            (flagged (dired-get-marked-files nil nil nil t))

@@ -40,6 +40,42 @@
 
 ;;; 1. Routing, multi-hop synthesis, and compression policy
 
+(ert-deftest dtq-safe-transfer-rsync-move-checks-content ()
+  (dtq-test--with-clean-state
+    (let ((dtq-rsync-use-append-verify t))
+      (dolist (modern '(t nil))
+        (let* ((dtq--rsync-supports-info-progress2 modern)
+               (cmd (dtq--build-command
+                     (dtq--make-job :op 'move :sources '("/src/a") :dest "/out/"))))
+          (should (member "-c" cmd))
+          (should-not (member "--append-verify" cmd))
+          (should (member "--remove-source-files" cmd)))))))
+
+(ert-deftest dtq-safe-transfer-rclone-overwrite-move-forces-transfer ()
+  (dtq-test--with-clean-state
+    (let ((cmd (dtq--build-command
+                (dtq--make-job :op 'move :sources '("/src/a") :dest "/rclone:demo:/out/"))))
+      (should (member "--ignore-times" cmd)))))
+
+(ert-deftest dtq-safe-transfer-rclone-update-move-preserves-skipped-source ()
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'move :sources '("/rclone:demo:/a")
+                              :dest "/out/" :conflict-policy 'update)))
+      (should (eq (dtq-job-backend job) 'tramp-worker))
+      (should (eq (dtq-job-preferred-backend job) 'tramp-worker))
+      (should-error (dtq--build-rclone-command job) :type 'user-error))))
+
+(ert-deftest dtq-safe-transfer-rclone-download-keeps-basename ()
+  (dtq-test--with-clean-state
+    (dolist (pair '((copy "/out/" "copyto" "/out/photos")
+                    (move "/rclone:other:/" "moveto" "other:photos")))
+      (let ((cmd (dtq--build-command
+                  (dtq--make-job :op (car pair) :sources '("/rclone:demo:/data/photos")
+                                 :dest (cadr pair)))))
+        (should (equal (nth 1 cmd) (nth 2 pair)))
+        (should (equal (car (last cmd)) (nth 3 pair)))
+        (should-not (member "--delete-empty-src-dirs" cmd))))))
+
 (ert-deftest dtq-test-local-copy-uses-rsync-no-compression ()
   "Local-to-local copy routes to rsync with partial and NO -z compression."
   (dtq-test--with-clean-state
@@ -230,6 +266,44 @@
         (kill-buffer buf)))))
 
 ;;; 7. Queued Trash, Permanent Delete, and Crash-Persistent Undo
+
+(ert-deftest dtq-test-dired-prefix-preserves-unrelated-marks ()
+  "A prefix selects files at point independently of other marks."
+  (let* ((dir (make-temp-file "dtq-prefix-" t))
+         (a (expand-file-name "a" dir))
+         (b (expand-file-name "b" dir))
+         (dired-transfer-queue-mode t)
+         (delete-by-moving-to-trash nil)
+         buf queued)
+    (unwind-protect
+        (progn
+          (with-temp-file a)
+          (with-temp-file b)
+          (setq buf (dired-noselect dir))
+          (with-current-buffer buf
+            (should (dired-goto-file a))
+            (dired-mark 1)
+            (cl-letf (((symbol-function 'dtq--prompt-dest) (lambda (&rest _) dir))
+                      ((symbol-function 'dtq--should-queue-op-p) (lambda (&rest _) t))
+                      ((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                      ((symbol-function 'dtq-enqueue)
+                       (lambda (_op files _dest) (setq queued files))))
+              (dolist (fn '(dtq--around-dired-do-copy dtq--around-dired-do-rename
+                            dtq--around-dired-do-delete))
+                (setq queued nil)
+                (should (dired-goto-file b))
+                (funcall fn #'ert-fail '(4))
+                (should (equal queued (list b)))
+                (should (equal (dired-get-marked-files nil 'marked) (list a)))))))
+      (when buf (kill-buffer buf))
+      (delete-directory dir t))))
+
+(ert-deftest dtq-test-dired-prefix-bypasses-flagged-delete ()
+  "Dired x takes no interactive prefix parameter; check the raw prefix."
+  (let ((current-prefix-arg '(16))
+        (dired-transfer-queue-mode t))
+    (cl-letf (((symbol-function 'dired-get-marked-files) #'ert-fail))
+      (should (equal (dtq--around-dired-do-flagged-delete #'list t) '(t))))))
 
 (ert-deftest dtq-test-queued-trash-and-undo-e2e-with-persistence ()
   "Queued trash moves files to trash, persists undo stack, and queued undo restores them."
@@ -1227,6 +1301,36 @@
         (dtq-recover-on-startup)
         (should (eq 'resumable (dtq-job-state (car dtq--jobs))))))))
 
+(ert-deftest dtq-five-recovery-preserves-unread-state ()
+  (dtq-test--with-clean-state
+    (let ((dtq--recovered-p nil)
+          (job (dtq-enqueue 'copy '("/a") "/b" :no-schedule t)))
+      (setf (dtq-job-state job) 'running (dtq-job-pid job) 42)
+      (dtq-save-state)
+      (setq dtq--jobs nil)
+      (cl-letf (((symbol-function 'dtq--pid-alive-p) (lambda (_) (error "probe"))))
+        (dtq-recover-on-startup))
+      (should-error (dtq-enqueue 'copy '("/c") "/d" :no-schedule t) :type 'user-error)
+      (should-not dtq--recovered-p)
+      (cl-letf (((symbol-function 'dtq--pid-alive-p) #'ignore))
+        (dtq-recover-on-startup))
+      (should dtq--recovered-p)
+      (should (equal '(("/a")) (mapcar #'dtq-job-sources dtq--jobs)))
+      (dtq-enqueue 'copy '("/c") "/d" :no-schedule t)
+      (should (= 2 (length dtq--jobs))))))
+
+(ert-deftest dtq-five-exit-checkpoint-does-not-stall-queue ()
+  (dtq-test--with-clean-state
+    (let ((first (dtq-enqueue 'copy '("/a") "/b" :no-schedule t))
+          (next (dtq-enqueue 'copy '("/c") "/d" :no-schedule t))
+          launched)
+      (setf (dtq-job-state first) 'running)
+      (cl-letf (((symbol-function 'dtq-save-state) (lambda () (error "checkpoint")))
+                ((symbol-function 'dtq--start-job) (lambda (job) (setq launched job))))
+        (dtq--handle-job-exit first 0 ""))
+      (should (eq 'done (dtq-job-state first)))
+      (should (eq launched next)))))
+
 (ert-deftest dtq-four-undo-partial-retry ()
   (dtq-test--with-clean-state
     (let* ((user-emacs-directory tmp-dir)
@@ -1250,6 +1354,36 @@
         (delete-file b)
         (should (zerop (run)))
         (should (file-exists-p b))))))
+
+(ert-deftest dtq-five-retry-only-current-output ()
+  (dtq-test--with-clean-state
+    (let ((job (dtq-enqueue 'copy '("/tmp/a") "/tmp/b" :no-schedule t))
+          (output "timed out"))
+      (cl-letf (((symbol-function 'dtq--build-command)
+                 (lambda (_) (list "sh" "-c" "echo \"$1\"; exit 1" "sh" output))))
+        (cl-labels ((drain ()
+                      (with-timeout (5 (ert-fail "Process did not exit"))
+                        (while (dtq-job-process job) (accept-process-output nil 0.05)))))
+          (unwind-protect
+              (progn
+                (dtq--schedule)
+                (drain)
+                (should (eq (dtq-job-state job) 'resumable))
+                (setq output "fatal")
+                (dtq-resume-job job)
+                (drain)
+                (should (eq (dtq-job-state job) 'failed))
+                (should-not (dtq-job-retry-timer job)))
+            (when (timerp (dtq-job-retry-timer job))
+              (cancel-timer (dtq-job-retry-timer job)))))))))
+
+
+(ert-deftest dtq-five-zero-undo-limit ()
+  (let ((dtq-undo-max-entries 0)
+        (dtq--undo-stack nil))
+    (dtq--push-undo-batch '((:orig "/a")))
+    (should-not dtq--undo-stack)))
+
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
