@@ -1136,5 +1136,96 @@
       (should (eq (dtq-job-backend job) 'tramp-worker))
       (should (eq (dtq-job-preferred-backend job) 'tramp-worker)))))
 
+(ert-deftest dtq-four-stage-rollback ()
+  (dtq-test--with-clean-state
+    (dolist (dispatch '(dtq-stage-dispatch-copy dtq-stage-dispatch-move))
+      (setq dtq--staging-files '("/a" "/b"))
+      (cl-letf (((symbol-function 'dtq-save-state) (lambda () (error "Disk full"))))
+        (should-error (funcall dispatch "/out/")))
+      (should (equal dtq--staging-files '("/a" "/b")))
+      (should-not dtq--jobs))))
+
+(ert-deftest dtq-four-header-down ()
+  (let* ((bar (dtq-ui--command-bar))
+         (pos (string-match (regexp-quote "[J]") bar)))
+    (should pos)
+    (should (eq (lookup-key (get-text-property pos 'local-map bar)
+                            [header-line mouse-1]) 'dtq-ui-move-down))))
+
+(ert-deftest dtq-four-undo-must-restore ()
+  (dtq-test--with-clean-state
+    (let* ((user-emacs-directory tmp-dir)
+           (orig (make-temp-file (expand-file-name "orig" tmp-dir)))
+           (trash (make-temp-file (expand-file-name "trash" tmp-dir)))
+           (id (file-attribute-file-identifier (file-attributes trash)))
+           (job (dtq--make-job :op 'undo :sources (list orig)
+                               :undo-batch (list (list :orig orig :trash trash :file-id id)))))
+      (dolist (missing '(nil t))
+        (when missing (delete-file trash) (delete-file orig))
+        (let ((cmd (dtq--build-tramp-worker-command job)))
+          (should-not (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd)))))
+        (unless missing
+          (should (file-exists-p orig))
+          (should (equal id (file-attribute-file-identifier (file-attributes trash)))))))))
+
+(ert-deftest dtq-four-trash-cr ()
+  (dtq-test--with-clean-state
+    (let* ((user-emacs-directory tmp-dir)
+           (orig (make-temp-file (expand-file-name "a\rb" tmp-dir)))
+           (bin (expand-file-name "bin" tmp-dir))
+           (job (dtq-enqueue 'trash (list orig) bin :no-schedule t))
+           (cmd (dtq--build-tramp-worker-command job)))
+      (make-directory bin)
+      (with-temp-buffer
+        (should (zerop (apply #'call-process (car cmd) nil t nil (cdr cmd))))
+        (dtq--ingest-output job (buffer-string) t))
+      (should (equal orig (plist-get (car (dtq-job-trashed-items job)) :orig))))))
+
+(ert-deftest dtq-four-unsupported-policy ()
+  (dolist (spec '(("/docker:web:/dir/" skip) ("/podman:web:/dir/" update)
+                  ("/docker:web:/dir/" backup) ("/rclone:drive:/dir/" backup)))
+    (should-error (dtq--build-command
+                   (dtq--make-job :sources '("/tmp/a") :dest (car spec)
+                                  :conflict-policy (cadr spec))) :type 'user-error)))
+
+(ert-deftest dtq-four-container-user ()
+  (should (eq 'tramp-worker
+              (dtq--classify-backend '("/tmp/a") "/docker:alice@web:/dir/" 'copy))))
+
+(ert-deftest dtq-four-probe-env ()
+  (let ((job (dtq--make-job :sources '("/tmp/a") :dest "/rclone:drive:/dir/"
+                            :backend 'tramp-worker :preferred-backend 'rclone)))
+    (cl-letf (((symbol-function 'executable-find) #'identity)
+              ((symbol-function 'dtq--resolve-rclone-pass-entry) #'ignore)
+              ((symbol-function 'dtq--rclone-env-for-remote)
+               (lambda (_) '("DTQ_TEST_PROJECTION=yes")))
+              ((symbol-function 'call-process)
+               (lambda (&rest _) (if (getenv "DTQ_TEST_PROJECTION") 0 1))))
+      (should (dtq--fast-backend-ready-p job))
+      (should (eq 'tramp-worker (dtq-job-backend job))))))
+
+(ert-deftest dtq-four-overlap ()
+  (dtq-test--with-clean-state
+    (cl-letf (((symbol-function 'dtq--start-job) #'ignore))
+      (let* ((copy (dtq-enqueue 'copy '("/tree/sub/a") "/ssh:h:/out/"))
+             (delete (dtq-enqueue 'delete '("/tree/") nil))
+             (other (dtq-enqueue 'delete '("/tree2") nil)))
+        (should (eq 'queued (dtq-job-state delete)))
+        (should (eq 'running (dtq-job-state other)))
+        (setf (dtq-job-state copy) 'done (dtq-job-state other) 'done)
+        (dtq--schedule)
+        (should (eq 'running (dtq-job-state delete)))))))
+
+(ert-deftest dtq-four-exhausted-restart ()
+  (dtq-test--with-clean-state
+    (let ((dtq--recovered-p nil) (dtq-auto-resume-on-startup t)
+          (job (dtq-enqueue 'copy '("/a") "/b" :no-schedule t)))
+      (setf (dtq-job-retries job) (dtq-job-max-retries job))
+      (cl-letf (((symbol-function 'dtq--start-job) #'ignore))
+        (dtq--handle-job-exit job 12 "network interrupted")
+        (setq dtq--jobs nil)
+        (dtq-recover-on-startup)
+        (should (eq 'resumable (dtq-job-state (car dtq--jobs))))))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here

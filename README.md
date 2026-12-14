@@ -26,6 +26,7 @@ TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired
            :repo "hwiorn/emacs-dired-transfer-queue"
            :files ("dired-transfer-queue.el"))
   :after dired
+  :demand t
   :bind (:map dired-mode-map
               ("C-c q"   . dired-transfer-queue-open)
               ("C-c C-a" . dtq-stage-add)

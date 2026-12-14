@@ -190,6 +190,7 @@ Disabled by default so `'overwrite' safely replaces modified files."
   (bytes-done "" :type string)
   (retries 0 :type integer)
   (max-retries 3 :type integer)
+  (retry-exhausted nil :type boolean)
   (last-error nil :type (or null string))
   (pid nil :type (or null integer))
   (process nil)                            ; live process object (never persisted)
@@ -394,7 +395,8 @@ moves, remote moves, and all copies are queued."
                        (or (tramp-file-name-domain vec)
                            (and (dtq--ssh-method-p method)
                                 (string-match-p "\\`[:-]" (tramp-file-name-localname vec)))
-                           (and (dtq--rclone-method-p method)
+                           (and (or (dtq--rclone-method-p method)
+                                    (dtq--container-method-p method))
                                 (or (tramp-file-name-user vec)
                                     (tramp-file-name-port vec)))))))
                  (cons dest sources))
@@ -835,6 +837,8 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
 (defun dtq--build-rclone-command (job)
   "Build argv list for Tier 2 `rclone' execution of JOB."
   (dtq--check-fast-route job 'rclone)
+  (unless (memq (dtq-job-conflict-policy job) '(overwrite update skip))
+    (user-error "Unsupported rclone conflict policy: %s" (dtq-job-conflict-policy job)))
   (dtq--rclone-remotes-in-job job)
   (let* ((src (car (dtq-job-sources job)))
          (dst (dtq-job-dest job))
@@ -861,6 +865,8 @@ When PROTECT-ARGS is nil and PATH is remote, shell-quotes remote localname."
 (defun dtq--build-container-command (job)
   "Build argv list for container (`docker'/`podman'/`incus'/`lxd') JOB."
   (dtq--check-fast-route job 'container)
+  (unless (eq (dtq-job-conflict-policy job) 'overwrite)
+    (user-error "Container copy supports only overwrite"))
   (let* ((src (car (dtq-job-sources job)))
          (dst (dtq-job-dest job))
          (s-vec (dtq--dissect src))
@@ -970,7 +976,7 @@ never appear in `ps' argv or hit ARG_MAX."
                               (error "Trash did not move the source"))
                             (unless (and dtq-target dtq-id)
                               (error "Cannot identify moved Trash item"))
-                            (let ((print-escape-newlines t))
+                            (let ((print-escape-newlines t) (print-escape-control-characters t))
                               (princ (format "[DTQ-TRASH-RECORD %S]\n"
                                              (list :orig orig :trash dtq-target
                                                    :info nil :file-id dtq-id)))))
@@ -994,18 +1000,19 @@ never appear in `ps' argv or hit ARG_MAX."
                                (trashed (plist-get entry :trash))
                                (expected (plist-get entry :file-id))
                                (parent (and orig (file-name-directory orig))))
-                          (when (and trashed orig
-                                     (or (file-exists-p trashed) (file-symlink-p trashed)))
-                            (if (or (file-exists-p orig) (file-symlink-p orig))
-                                (princ (format "[DTQ-WARN] Skipped undo (target exists): %s\n" orig))
-                              (unless (and expected
-                                           (equal expected
-                                                  (file-attribute-file-identifier
-                                                   (file-attributes trashed))))
-                                (error "Unverified Trash identity; restore manually: %s" trashed))
-                              (when (and parent (not (file-directory-p parent)))
-                                (make-directory parent t))
-                              (rename-file trashed orig nil))))
+                          (unless (and trashed orig
+                                       (or (file-exists-p trashed) (file-symlink-p trashed)))
+                            (error "Missing Trash item for %s" orig))
+                          (when (or (file-exists-p orig) (file-symlink-p orig))
+                            (error "Undo target exists: %s" orig))
+                          (unless (and expected
+                                       (equal expected
+                                              (file-attribute-file-identifier
+                                               (file-attributes trashed))))
+                            (error "Unverified Trash identity; restore manually: %s" trashed))
+                          (when (and parent (not (file-directory-p parent)))
+                            (make-directory parent t))
+                          (rename-file trashed orig nil))
                         (princ (format "[DTQ-PROGRESS %d%%]\n" (/ (* idx 100) total)))))
                      (_
                       (let ((dest-is-dir (or (file-directory-p dest)
@@ -1039,7 +1046,8 @@ never appear in `ps' argv or hit ARG_MAX."
          (emacs-bin (expand-file-name invocation-name invocation-directory)))
     (with-file-modes #o600
       (with-temp-file script-file
-        (prin1 payload (current-buffer))
+        (let ((print-escape-control-characters t))
+          (prin1 payload (current-buffer)))
         (insert "\n")))
     (setf (dtq-job-worker-script job) script-file)
     (list emacs-bin "-Q" "--batch" "-l" script-file)))
@@ -1152,6 +1160,12 @@ never appear in `ps' argv or hit ARG_MAX."
         t)
     (user-error nil)))
 
+(defun dtq--probe-environment (job)
+  "Build the preferred backend environment without changing running JOB."
+  (let ((probe (copy-dtq-job job)))
+    (setf (dtq-job-backend probe) (dtq-job-preferred-backend job))
+    (dtq--process-environment-for-job probe)))
+
 (defun dtq--fast-backend-ready-p (job)
   "Probe whether JOB's `preferred-backend' (`rsync'/`rclone') is reachable again."
   (pcase (and (dtq--probe-route-valid-p job) (dtq-job-preferred-backend job))
@@ -1162,7 +1176,7 @@ never appear in `ps' argv or hit ARG_MAX."
            (when-let* (((dtq--compute-hops vec))
                        (ssh-args (dtq--build-ssh-transport-args vec))
                   (target (dtq--format-ssh-hop vec nil))
-                  (process-environment (dtq--process-environment-for-job job)))
+                  (process-environment (dtq--probe-environment job)))
              (zerop (apply #'call-process (car ssh-args) nil nil nil
                            (append (cdr ssh-args)
                                    (list "-o" "BatchMode=yes" "--" target "command -v rsync")))))
@@ -1173,7 +1187,7 @@ never appear in `ps' argv or hit ARG_MAX."
                              (dtq--dissect (car (dtq-job-sources job)))))
                     (remote (tramp-file-name-host vec))
                     ((dtq--valid-token-p remote)))
-              (let ((process-environment (dtq--process-environment-for-job job)))
+              (let ((process-environment (dtq--probe-environment job)))
                 (zerop (call-process dtq-rclone-program nil nil nil
                                      "lsd" "--max-depth" "1" "--" (format "%s:" remote))))
             nil)))
@@ -1210,7 +1224,7 @@ never appear in `ps' argv or hit ARG_MAX."
                               (dtq--valid-token-p (tramp-file-name-host vec)))
                      (list dtq-rclone-program "lsd" "--max-depth" "1" "--contimeout" "5s"
                            "--" (format "%s:" (tramp-file-name-host vec)))))))
-           (process-environment (dtq--process-environment-for-job job)))
+           (process-environment (dtq--probe-environment job)))
       (when cmd
         (ignore-errors
           (let ((proc (make-process
@@ -1247,12 +1261,45 @@ never appear in `ps' argv or hit ARG_MAX."
                   (eq (dtq-job-state j) 'auth-required)))
            dtq--jobs))
 
+(defun dtq--active-p (job)
+  "Return non-nil while JOB holds a slot or a process."
+  (or (eq (dtq-job-state job) 'running) (dtq-job-process job)))
+
+(defun dtq--writes (job)
+  "Return paths that JOB may modify, including restore inputs."
+  (append (when (dtq-job-dest job) (list (dtq-job-dest job)))
+          (unless (eq (dtq-job-op job) 'copy) (dtq-job-sources job))
+          (mapcar (lambda (entry) (plist-get entry :trash)) (dtq-job-undo-batch job))))
+
+(defun dtq--overlap-p (writes paths)
+  "Check WRITES against PATHS lexically without probing remote hosts."
+  (cl-some
+   (lambda (write)
+     (when write
+       (let ((a (file-name-as-directory write)))
+         (cl-some (lambda (path)
+                    (when path
+                      (let ((b (file-name-as-directory path)))
+                        (or (string-prefix-p a b) (string-prefix-p b a)))))
+                  paths))))
+   writes))
+
+(defun dtq--busy-path-p (job)
+  "Prevent concurrent overlapping writes or reads during a write by JOB."
+  (let ((writes (dtq--writes job)))
+    (cl-some
+     (lambda (other)
+       (when (dtq--active-p other)
+         (let ((busy (dtq--writes other)))
+           (or (dtq--overlap-p writes busy)
+               (dtq--overlap-p writes (dtq-job-sources other))
+               (dtq--overlap-p busy (dtq-job-sources job))))))
+     dtq--jobs)))
+
 (defun dtq--running-count (&optional machine-key)
   "Return count of currently running jobs (globally, or for MACHINE-KEY)."
   (cl-count-if (lambda (j)
-                 (and (or (eq (dtq-job-state j) 'running)
-                          (and (eq (dtq-job-state j) 'paused)
-                               (dtq-job-process j)))
+                 (and (dtq--active-p j)
                       (or (null machine-key)
                           (equal (dtq-job-machine-key j) machine-key))))
                dtq--jobs))
@@ -1264,7 +1311,8 @@ never appear in `ps' argv or hit ARG_MAX."
                (< (dtq--running-count) dtq-max-concurrent-global))
       (let ((mkey (dtq-job-machine-key job)))
         (when (and (not (dtq--machine-auth-blocked-p mkey))
-                   (< (dtq--running-count mkey) (dtq--machine-limit mkey)))
+                   (< (dtq--running-count mkey) (dtq--machine-limit mkey))
+                   (not (dtq--busy-path-p job)))
           ;; Reserve the slot before credential lookup can dispatch sentinels.
           (setf (dtq-job-state job) 'running
                 (dtq-job-attempted job) t)
@@ -1396,6 +1444,7 @@ never appear in `ps' argv or hit ARG_MAX."
       (setf (dtq-job-state job) 'resumable
             (dtq-job-last-error job)
             (format "Retries exhausted (exit %d) — partial preserved, press 'r' to resume" exit-code))
+      (setf (dtq-job-retry-exhausted job) t)
       (message "[DTQ] %s paused as RESUMABLE after %d retries (partial preserved)."
                (dtq-job-id job) (dtq-job-max-retries job))))
    ;; Other non-zero failure -> failed (except partial rsync exit codes handled above)
@@ -1514,6 +1563,7 @@ never appear in `ps' argv or hit ARG_MAX."
         :trashed-items (dtq-job-trashed-items job)
         :fallback-count (dtq-job-fallback-count job)
         :retries (dtq-job-retries job)
+        :retry-exhausted (dtq-job-retry-exhausted job)
         :max-retries (dtq-job-max-retries job)
         :last-error (dtq-job-last-error job)
         :pid (dtq-job-pid job)
@@ -1557,6 +1607,7 @@ never appear in `ps' argv or hit ARG_MAX."
    :trashed-items (plist-get plist :trashed-items)
    :fallback-count (or (plist-get plist :fallback-count) 0)
    :retries (or (plist-get plist :retries) 0)
+   :retry-exhausted (plist-get plist :retry-exhausted)
    :max-retries (or (plist-get plist :max-retries) dtq-default-max-retries)
    :last-error (plist-get plist :last-error)
    :pid (plist-get plist :pid)
@@ -1606,7 +1657,8 @@ never appear in `ps' argv or hit ARG_MAX."
         (let ((tmp (make-temp-file (expand-file-name ".dtq-state-" dir)))
               (coding-system-for-write 'utf-8-unix))
           (unwind-protect
-              (let ((print-length nil) (print-level nil) (print-quoted t))
+              (let ((print-length nil) (print-level nil) (print-quoted t)
+                    (print-escape-control-characters t))
                 (with-temp-file tmp
                   (insert ";; -*- mode: emacs-lisp; coding: utf-8-unix -*-\n")
                   (prin1 data (current-buffer))
@@ -1700,7 +1752,8 @@ Returns the number of interrupted RUNNING jobs recovered as RESUMABLE."
       (when (memq (dtq-job-state job) '(queued resumable))
         (setf (dtq-job-state job)
               (cond ((not (eq (dtq-job-op job) 'copy)) 'paused)
-                    (dtq-auto-resume-on-startup 'queued)
+                    ((and dtq-auto-resume-on-startup
+                          (not (dtq-job-retry-exhausted job))) 'queued)
                     (t 'resumable)))))
     (when dtq--jobs
       (message "[DTQ] Check recovered jobs in %s before resuming" dtq-buffer-name)
@@ -1818,6 +1871,7 @@ Splits multi-source `rclone'/`container' or mixed-endpoint jobs automatically."
        ((memq (dtq-job-state job) '(paused resumable auth-required failed))
         (setf (dtq-job-state job) 'queued
               (dtq-job-retries job) 0
+              (dtq-job-retry-exhausted job) nil
               (dtq-job-last-error job) nil
               (dtq-job-updated-at job) (float-time))
         (dtq-save-state)
@@ -1886,29 +1940,29 @@ Splits multi-source `rclone'/`container' or mixed-endpoint jobs automatically."
   (dtq-save-state)
   (message "[DTQ] Staging cart cleared."))
 
+(defun dtq--dispatch-staged (op dest)
+  "Commit staged OP to DEST and the empty cart in one state save."
+  (unless dtq--staging-files
+    (user-error "DTQ staging cart is empty"))
+  (let ((target (or dest (dired-current-directory)))
+        (files (reverse dtq--staging-files)))
+    (let ((dtq--staging-files nil))
+      (dtq-enqueue op files target :no-schedule t))
+    (setq dtq--staging-files nil)
+    (dtq--schedule)
+    (message "[DTQ] Enqueued %d staged file(s) (%s) -> %s" (length files) op target)))
+
 ;;;###autoload
 (defun dtq-stage-dispatch-copy (&optional dest)
   "Enqueue all staged files as a copy job into DEST (default: current Dired dir)."
   (interactive)
-  (unless dtq--staging-files
-    (user-error "DTQ staging cart is empty"))
-  (let ((target (or dest (dired-current-directory)))
-        (files (nreverse (copy-sequence dtq--staging-files))))
-    (setq dtq--staging-files nil)
-    (dtq-enqueue 'copy files target)
-    (message "[DTQ] Enqueued %d staged file(s) -> %s" (length files) target)))
+  (dtq--dispatch-staged 'copy dest))
 
 ;;;###autoload
 (defun dtq-stage-dispatch-move (&optional dest)
   "Enqueue all staged files as a move job into DEST (default: current Dired dir)."
   (interactive)
-  (unless dtq--staging-files
-    (user-error "DTQ staging cart is empty"))
-  (let ((target (or dest (dired-current-directory)))
-        (files (nreverse (copy-sequence dtq--staging-files))))
-    (setq dtq--staging-files nil)
-    (dtq-enqueue 'move files target)
-    (message "[DTQ] Enqueued %d staged file(s) (move) -> %s" (length files) target)))
+  (dtq--dispatch-staged 'move dest))
 
 ;;; Dired `C`/`R` Interception & Global Minor Mode
 
@@ -2238,7 +2292,8 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
                  ("x" "Cancel" dtq-ui-cancel-at-point)
                  ("d" "Delete" dtq-ui-delete-at-point)
                  ("c" "ClearDone" dtq-ui-clear-finished)
-                 ("K/J" "Reorder" dtq-ui-move-up)
+                 ("K" "Up" dtq-ui-move-up)
+                 ("J" "Down" dtq-ui-move-down)
                  ("P" "Policy" dtq-ui-cycle-policy-at-point)
                  ("V" "Verify" dtq-ui-toggle-verify-at-point)
                  ("u" "UndoTrash" dtq-undo-last-trash)
