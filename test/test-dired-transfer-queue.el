@@ -1774,5 +1774,220 @@
       (should (eq 'rsync-remote (dtq-job-backend restored)))
       (should (eq 'tunnel (dtq-job-remote-stage restored))))))
 
+(ert-deftest dtq-remote-multiple-sources-build-command ()
+  "H1: Multiple SSH sources from the same endpoint build a valid rsync-remote argv."
+  (dtq-test--with-clean-state
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:u@hostA:/x" "/ssh:u@hostA:/y")
+                               :dest "/ssh:b@[2001:db8::1]#2233:/my dir/"))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should (eq 'rsync-remote (dtq-job-backend job)))
+      (should (equal (car cmd) "ssh"))
+      (should (string-match-p "/x" remote-cmd))
+      (should (string-match-p "/y" remote-cmd))
+      (should (string-match-p "b@\\[2001:db8::1\\]:" remote-cmd)))))
+
+(ert-deftest dtq-posix-quote-roundtrip ()
+  "H2: dtq--posix-quote roundtrips spaces, single quotes, empty string, and Unicode via /bin/sh."
+  (dolist (sample '("plain" "" "my dir" "O'Br ien" "a'b'c" "한글 파일 '테스트'" "$HOME;`id`"))
+    (let* ((quoted (dtq--posix-quote sample))
+           (out (with-output-to-string
+                  (with-current-buffer standard-output
+                    (should (zerop (call-process "/bin/sh" nil t nil
+                                                 "-c" (concat "printf '%s' " quoted))))))))
+      (should (equal out sample)))))
+
+(ert-deftest dtq-remote-destination-path-roundtrip ()
+  "H2: direct and tunnel destination paths survive two-level POSIX shell parsing intact."
+  (dtq-test--with-clean-state
+    (dolist (stage '(direct tunnel))
+      (let* ((dest-path "/my dir/O'Brien/한글/")
+             (job (dtq--make-job :op 'copy
+                                 :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                 :dest (concat "/ssh:bob@hostB#2200:" dest-path))))
+        (setf (dtq-job-remote-stage job) stage)
+        (cl-letf (((symbol-function 'dtq--pick-tunnel-port) (lambda () 45123)))
+          (let* ((cmd (dtq--build-command job))
+                 (remote-cmd (car (last cmd)))
+                 ;; Level 1: hostA's /bin/sh extracts the last rsync operand (host:quoted-path)
+                 (host-a-arg
+                  (with-output-to-string
+                    (with-current-buffer standard-output
+                      (should (zerop (call-process "/bin/sh" nil t nil
+                                                   "-c"
+                                                   (format "set -- %s; eval \"printf '%%s' \\\"\\${$#}\\\"\"" remote-cmd)))))))
+                 (colon (string-match ":" host-a-arg))
+                 (host-b-raw (and colon (substring host-a-arg (1+ colon))))
+                 ;; Level 2: hostB's /bin/sh parses the path after ':'
+                 (host-b-path
+                  (with-output-to-string
+                    (with-current-buffer standard-output
+                      (should (zerop (call-process "/bin/sh" nil t nil
+                                                   "-c" (concat "printf '%s' " host-b-raw))))))))
+            (should colon)
+            (should (equal host-b-path dest-path))))))))
+
+(ert-deftest dtq-remote-directory-trailing-slash-equivalence ()
+  "H3: rsync-remote strips trailing slash from non-root source dirs to match tramp-worker."
+  (dtq-test--with-clean-state
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/data/project/")
+                               :dest "/ssh:bob@hostB:/backup/"))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should (string-match-p " -- /data/project " remote-cmd))
+      (should-not (string-match-p "/data/project/" remote-cmd)))))
+
+(ert-deftest dtq-remote-partial-fallback-skip ()
+  "H4: tramp-worker fallback after partial directory copy completes missing files under skip/update/backup."
+  (dtq-test--with-clean-state
+    (let* ((src-dir (expand-file-name "project" tmp-dir))
+           (dst-root (expand-file-name "backup/" tmp-dir))
+           (dst-proj (expand-file-name "project" dst-root)))
+      (make-directory src-dir t)
+      (make-directory dst-proj t)
+      (write-region "aaa" nil (expand-file-name "a.txt" src-dir) nil 'silent)
+      (write-region "bbb" nil (expand-file-name "b.txt" src-dir) nil 'silent)
+      ;; Simulate partial copy: a.txt already exists with earlier content, b.txt missing
+      (write-region "existing-a" nil (expand-file-name "a.txt" dst-proj) nil 'silent)
+      (let* ((job (dtq--make-job :op 'copy :sources (list src-dir) :dest dst-root
+                                 :backend 'tramp-worker :conflict-policy 'skip))
+             (cmd (dtq--build-tramp-worker-command job)))
+        (should (zerop (apply #'call-process (car cmd) nil nil nil (cdr cmd))))
+        ;; Existing a.txt preserved (skip), missing b.txt copied!
+        (should (equal "existing-a" (with-temp-buffer
+                                      (insert-file-contents (expand-file-name "a.txt" dst-proj))
+                                      (buffer-string))))
+        (should (equal "bbb" (with-temp-buffer
+                               (insert-file-contents (expand-file-name "b.txt" dst-proj))
+                               (buffer-string))))))))
+
+(ert-deftest dtq-load-state-revalidates-remote-stage ()
+  "H5: dtq-load-state demotes incompatible saved tunnel stage when tunnel is disabled."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/a.bin")
+                              :dest "/ssh:bob@hostB:/backup/")))
+      (setf (dtq-job-remote-stage job) 'tunnel)
+      (setq dtq--jobs (list job))
+      (dtq-save-state)
+      (setq dtq--jobs nil)
+      (let ((dtq-rsync-remote-allow-tunnel nil))
+        (dtq-load-state)
+        (should (= 1 (length dtq--jobs)))
+        (should (eq 'tramp-worker (dtq-job-backend (car dtq--jobs))))
+        (should (null (dtq-job-remote-stage (car dtq--jobs))))))))
+
+(ert-deftest dtq-remote-openrsync-capabilities ()
+  "M1/M6: Default remote rsync omits --skip-compress, respects dtq-remote-rsync-program, and classifies errors."
+  (dtq-test--with-clean-state
+    (let* ((dtq-remote-rsync-program "/opt/homebrew/bin/rsync")
+           (job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:bob@hostB:/backup/"))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should (string-match-p "/opt/homebrew/bin/rsync" remote-cmd))
+      (should (string-match-p " -z " remote-cmd))
+      (should-not (string-match-p "--skip-compress=" remote-cmd)))
+    ;; Unrecognized option skips tunnel and falls back straight to tramp-worker
+    (cl-letf (((symbol-function 'dtq--schedule) #'ignore))
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:bob@hostB:/backup/")))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 1 "rsync: unrecognized option `--skip-compress=zip'")
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (eq 'queued (dtq-job-state job))))
+      ;; Disk full stops as failed instead of cascading blindly
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:bob@hostB:/backup/")))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 11 "rsync: write failed: No space left on device (28)")
+        (should (eq 'failed (dtq-job-state job)))))))
+
+(ert-deftest dtq-remote-resume-promotes-fast-backend ()
+  "M2: direct->tunnel does not exhaust fallback-count, so tramp-worker can promote back to rsync-remote."
+  (dtq-test--with-clean-state
+    (cl-letf (((symbol-function 'dtq--schedule) #'ignore)
+              ((symbol-function 'dtq--fast-backend-ready-p) (lambda (_j) t)))
+      (let ((job (dtq--make-job :op 'copy
+                                :sources '("/ssh:alice@hostA:/srv/a.bin")
+                                :dest "/ssh:bob@hostB:/backup/")))
+        (push job dtq--jobs)
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 255 "Connection timed out")
+        (should (eq 'tunnel (dtq-job-remote-stage job)))
+        (should (= 0 (dtq-job-fallback-count job)))
+        (setf (dtq-job-state job) 'running)
+        (dtq--handle-job-exit job 255 "Connection timed out")
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (= 1 (dtq-job-fallback-count job)))
+        (should (dtq--maybe-promote-backend job))
+        (should (eq 'rsync-remote (dtq-job-backend job)))
+        (should (eq 'direct (dtq-job-remote-stage job)))))))
+
+(ert-deftest dtq-remote-shared-endpoint-concurrency ()
+  "M3: A->B and A->C share ssh:hostA concurrency cap and auth-blocked state."
+  (dtq-test--with-clean-state
+    (let* ((dtq-machine-concurrency-alist '(("ssh:hostA" . 1) ("*" . 2)))
+           (j1 (dtq--make-job :op 'copy :sources '("/ssh:hostA:/a") :dest "/ssh:hostB:/b"))
+           (j2 (dtq--make-job :op 'copy :sources '("/ssh:hostA:/c") :dest "/ssh:hostC:/d"))
+           (started nil))
+      (setq dtq--jobs (list j1 j2))
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j) (push (dtq-job-id j) started))))
+        (dtq--schedule)
+        (should (= 1 (length started)))
+        (should (eq 'running (dtq-job-state j1)))
+        (should (eq 'queued (dtq-job-state j2))))
+      ;; Auth-blocking j1 also blocks j2 via shared ssh:hostA endpoint
+      (setf (dtq-job-state j1) 'auth-required)
+      (should (dtq--machine-auth-blocked-p (dtq-job-machine-key j2))))))
+
+(ert-deftest dtq-remote-launch-error-fallback ()
+  "M4: Pre-launch error on rsync-remote falls back to tramp-worker instead of failing."
+  (dtq-test--with-clean-state
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:bob@hostB:/backup/"))
+           (backends-seen nil))
+      (setq dtq--jobs (list job))
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j)
+                   (push (dtq-job-backend j) backends-seen)
+                   (when (eq (dtq-job-backend j) 'rsync-remote)
+                     (error "Cannot start ssh")))))
+        (dtq--schedule)
+        (should (equal '(tramp-worker rsync-remote) backends-seen))
+        (should (eq 'tramp-worker (dtq-job-backend job)))
+        (should (eq 'running (dtq-job-state job)))))))
+
+(ert-deftest dtq-remote-multihop-and-ipv6-tunnel-commands ()
+  "P1: Multi-hop -J args and IPv6 reverse tunnel forwarding format properly."
+  (dtq-test--with-clean-state
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:jump1|ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:jump2|ssh:bob@hostB#2222:/backup/"))
+           (cmd (dtq--build-command job))
+           (remote-cmd (car (last cmd))))
+      (should (member "-J" cmd))
+      (should (member "jump1" cmd))
+      (should (string-match-p "-J jump2" remote-cmd))
+      (should (string-match-p "-p 2222" remote-cmd)))
+    (let* ((job (dtq--make-job :op 'copy
+                               :sources '("/ssh:alice@hostA:/srv/a.bin")
+                               :dest "/ssh:bob@[2001:db8::1]#2233:/backup/")))
+      (setf (dtq-job-remote-stage job) 'tunnel)
+      (cl-letf (((symbol-function 'dtq--pick-tunnel-port) (lambda () 45123)))
+        (let* ((cmd (dtq--build-command job))
+               (remote-cmd (car (last cmd))))
+          (should (member "127.0.0.1:45123:[2001:db8::1]:2233" cmd))
+          (should (string-match-p "HostKeyAlias=2001:db8::1" remote-cmd)))))))
+
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
