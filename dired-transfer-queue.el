@@ -64,9 +64,24 @@
   :type 'file
   :group 'dired-transfer-queue)
 
-(defcustom dtq-max-concurrent-global 4
-  "Maximum total number of transfer jobs running concurrently across all machines."
+(defcustom dtq-max-concurrent-local 4
+  "Maximum concurrent transfer jobs in the local/volume pool.
+Kept separate from `dtq-max-concurrent-remote' so long remote transfers
+never starve local copies, moves, or Trash operations."
   :type 'integer
+  :group 'dired-transfer-queue)
+
+(defcustom dtq-max-concurrent-remote 6
+  "Maximum concurrent transfer jobs in the remote pool (SSH/rclone/TRAMP/etc.)."
+  :type 'integer
+  :group 'dired-transfer-queue)
+
+(defcustom dtq-max-concurrent-global nil
+  "Optional hard ceiling on total concurrent jobs across local and remote pools.
+When nil (default), concurrency is bounded independently by
+`dtq-max-concurrent-local' and `dtq-max-concurrent-remote'."
+  :type '(choice (const :tag "Auto (separate local/remote pools)" nil)
+                 (integer :tag "Hard global cap"))
   :group 'dired-transfer-queue)
 
 (defcustom dtq-machine-concurrency-alist
@@ -89,6 +104,24 @@ When nil, auto-checks \"rclone/config\" in the password store if present."
 (defcustom dtq-rclone-pass-prefix "rclone/"
   "Prefix in `gopass'/`pass' for per-remote rclone secret entries."
   :type 'string
+  :group 'dired-transfer-queue)
+
+(defcustom dtq-rclone-pass-entry-alist nil
+  "Explicit mapping from rclone remote names to existing `gopass'/`pass' entries.
+Each element is (REMOTE . SPEC), where SPEC is either:
+- a string entry path (e.g. \"infra/nas\"): projects `key: value' lines and,
+  when the first line is a bare password without a `pass:' key, projects it as
+  `PASS' (auto-obscured); or
+- a plist `(:entry ENTRY [:key RCLONE-KEY] [:field PASS-FIELD])' projecting
+  a single secret (default `:key' \"pass\", default `:field' first line)."
+  :type '(alist :key-type string :value-type sexp)
+  :group 'dired-transfer-queue)
+
+(defcustom dtq-rclone-auth-source-fallback t
+  "When non-nil, fall back to `auth-source-search' for rclone remote passwords.
+Uses `host' and `user' from the projected `gopass' entry first (no `rclone.conf'
+needed), falling back to `[remote]' in `rclone.conf' only if not in `gopass'."
+  :type 'boolean
   :group 'dired-transfer-queue)
 
 (defcustom dtq-rsync-use-append-verify nil
@@ -993,29 +1026,153 @@ slow links or highly compressible payloads over non-LAN links."
   "Return the configuration environment namespace for REMOTE."
   (upcase (replace-regexp-in-string "[^[:alnum:]]" "_" remote)))
 
+(defun dtq--extract-pass-field (text field)
+  "Extract value for case-insensitive key FIELD from multiline pass TEXT."
+  (when (and (stringp text) (stringp field))
+    (let ((target (downcase field))
+          (found nil))
+      (dolist (line (split-string text "\r?\n" t))
+        (when (and (null found)
+                   (string-match "\\`\\([[:alnum:]_-]+\\):[ \t]*\\(.*\\)\\'" line)
+                   (string= (downcase (match-string 1 line)) target))
+          (let ((v (string-trim (match-string 2 line))))
+            (unless (string-empty-p v)
+              (setq found v)))))
+      found)))
+
+(defun dtq--resolve-pass-pointer (val &optional depth seen)
+  "Resolve DTQ `pass://ENTRY[#FIELD]' pointer in VAL, or return VAL unchanged.
+Signals an error on cyclic references, excessive depth, or missing targets so
+literal `pass://' URIs are never silently passed as credentials."
+  (let ((depth (or depth 0)))
+    (if (and (stringp val)
+             (string-match "\\`pass://\\([^#\r\n]+\\)\\(?:#\\([[:alnum:]_-]+\\)\\)?\\'" val))
+        (let* ((target-entry (string-trim (match-string 1 val)))
+               (field (match-string 2 val))
+               (visit-key (if field (concat target-entry "#" field) target-entry)))
+          (when (or (>= depth 4) (member visit-key seen))
+            (error "Cyclic or too-deep pass:// pointer: %s" val))
+          (unless (dtq--valid-pass-entry-p target-entry)
+            (error "Invalid pass:// entry path: %s" val))
+          (let ((resolved (if field
+                              (dtq--extract-pass-field (dtq--read-pass-full target-entry) field)
+                            (dtq--read-pass-secret target-entry))))
+            (unless (and (stringp resolved) (not (string-empty-p resolved)))
+              (error "Failed to resolve pass:// pointer: %s" val))
+            (dtq--resolve-pass-pointer resolved (1+ depth) (cons visit-key seen))))
+      val)))
+
+(defun dtq--rclone-conf-section (remote)
+  "Return alist of (downcase-key . val) for [REMOTE] in `rclone.conf', or nil."
+  (let ((conf (or (let ((env-conf (getenv "RCLONE_CONFIG")))
+                    (and env-conf (not (string-empty-p env-conf)) env-conf))
+                  (expand-file-name "~/.config/rclone/rclone.conf"))))
+    (when (and (stringp conf) (file-readable-p conf))
+      (ignore-errors
+        (with-temp-buffer
+          (insert-file-contents conf)
+          (let ((in-section nil)
+                (res nil))
+            (dolist (line (split-string (buffer-string) "\r?\n" t))
+              (let ((trimmed (string-trim line)))
+                (cond
+                 ((or (string-empty-p trimmed)
+                      (string-prefix-p "#" trimmed)
+                      (string-prefix-p ";" trimmed))
+                  nil)
+                 ((string-match "\\`\\[\\([^]]+\\)\\]\\'" trimmed)
+                  (setq in-section (string= (string-trim (match-string 1 trimmed)) remote)))
+                 ((and in-section (string-match "\\`\\([[:alnum:]_-]+\\)[ \t]*=[ \t]*\\(.*\\)\\'" trimmed))
+                  (push (cons (downcase (match-string 1 trimmed))
+                              (string-trim (match-string 2 trimmed)))
+                        res)))))
+            (nreverse res)))))))
+
+(defun dtq--rclone-auth-source-secret (host user)
+  "Look up secret for HOST and optional USER via `auth-source-search'."
+  (when (and (stringp host) (not (string-empty-p host)))
+    (require 'auth-source)
+    (let* ((query (append (list :host host :max 1)
+                          (when (and (stringp user) (not (string-empty-p user)))
+                            (list :user user))))
+           (found (car (ignore-errors (apply #'auth-source-search query))))
+           (sec (plist-get found :secret)))
+      (when (functionp sec)
+        (setq sec (ignore-errors (funcall sec))))
+      (when (and (stringp sec) (not (string-empty-p sec)))
+        sec))))
+
 (defun dtq--rclone-env-for-remote (remote &optional use-cache)
-  "Project `gopass'/`pass' entry `rclone/<REMOTE>' to `RCLONE_CONFIG_*' vars.
+  "Project `gopass'/`pass' and `auth-source-pass' secrets to `RCLONE_CONFIG_*'.
+Supports:
+1. `dtq-rclone-pass-entry-alist' explicit mapping (string or plist spec),
+2. `dtq-rclone-pass-prefix'<REMOTE> entries with `pass://ENTRY[#FIELD]' refs,
+3. `dtq-rclone-auth-source-fallback' using `host'/`user' from `gopass' (no
+   `rclone.conf' required) or `[REMOTE]' in `rclone.conf' when no password key
+   was projected.
 When USE-CACHE is non-nil (TRAMP hot path), uses `dtq-rclone-env-cache-ttl'."
   (when (dtq--valid-token-p remote)
     (let* ((now (float-time))
            (cached (and use-cache (gethash remote dtq--rclone-env-cache))))
       (if (and cached (< (- now (car cached)) dtq-rclone-env-cache-ttl))
           (cdr cached)
-        (let* ((entry (concat dtq-rclone-pass-prefix remote))
-               (text (dtq--read-pass-full entry))
-               (norm-remote (dtq--rclone-env-name remote))
+        (let* ((norm-remote (dtq--rclone-env-name remote))
                (obscure-keys '("pass" "password" "password2" "key_file_pass"))
-               (vars nil))
-          (when text
-            (dolist (line (split-string text "\n" t))
-              (when (string-match "\\`\\([[:alnum:]_-]+\\):[ \t]*\\(.*\\)\\'" line)
-                (let* ((raw-key (downcase (match-string 1 line)))
-                       (val (string-trim (match-string 2 line)))
-                       (norm-key (upcase (replace-regexp-in-string "[^[:alnum:]]" "_" raw-key))))
-                  (unless (string-empty-p val)
-                    (when (member (downcase norm-key) obscure-keys)
-                      (setq val (dtq--rclone-obscure val)))
-                    (push (format "RCLONE_CONFIG_%s_%s=%s" norm-remote norm-key val) vars))))))
+               (alist-spec (cdr (assoc remote dtq-rclone-pass-entry-alist)))
+               (vars nil)
+               (seen-keys nil)
+               (kv-host nil)
+               (kv-user nil)
+               (emit (lambda (raw-key raw-val)
+                       (let* ((val (dtq--resolve-pass-pointer raw-val))
+                              (norm-key (upcase (replace-regexp-in-string "[^[:alnum:]]" "_" raw-key))))
+                         (unless (or (null val) (string-empty-p val))
+                           (when (string= norm-key "HOST") (setq kv-host val))
+                           (when (string= norm-key "USER") (setq kv-user val))
+                           (when (member (downcase norm-key) obscure-keys)
+                             (setq val (dtq--rclone-obscure val)))
+                           (push norm-key seen-keys)
+                           (push (format "RCLONE_CONFIG_%s_%s=%s" norm-remote norm-key val) vars))))))
+          (cond
+           ;; Plist mapping: (:entry ENTRY [:key RCLONE-KEY] [:field PASS-FIELD])
+           ((and (listp alist-spec) (plist-get alist-spec :entry))
+            (let* ((entry (plist-get alist-spec :entry))
+                   (rclone-key (or (plist-get alist-spec :key) "pass"))
+                   (field (plist-get alist-spec :field))
+                   (raw-val (if field
+                                (dtq--extract-pass-field (dtq--read-pass-full entry) field)
+                              (dtq--read-pass-secret entry))))
+              (when raw-val
+                (funcall emit rclone-key raw-val))))
+           ;; String mapping or default rclone/<remote>
+           (t
+            (let* ((entry (if (stringp alist-spec)
+                              alist-spec
+                            (concat dtq-rclone-pass-prefix remote)))
+                   (text (dtq--read-pass-full entry))
+                   (lines (and text (split-string text "\r?\n" t))))
+              (dolist (line lines)
+                (when (string-match "\\`\\([[:alnum:]_-]+\\):[ \t]*\\(.*\\)\\'" line)
+                  (let ((raw-key (downcase (match-string 1 line)))
+                        (val (string-trim (match-string 2 line))))
+                    (unless (string-empty-p val)
+                      (funcall emit raw-key val)))))
+              ;; When mapped via alist to a standard pass entry whose first line is a bare password
+              (when (and (stringp alist-spec)
+                         lines
+                         (not (member "PASS" seen-keys))
+                         (not (member "PASSWORD" seen-keys))
+                         (not (string-match-p "\\`[[:alnum:]_-]+:[ \t]*" (car lines))))
+                (funcall emit "pass" (string-trim (car lines)))))))
+          ;; Option 2: auth-source-pass fallback (gopass kv host/user first, rclone.conf second)
+          (when (and dtq-rclone-auth-source-fallback
+                     (not (member "PASS" seen-keys))
+                     (not (member "PASSWORD" seen-keys)))
+            (let* ((conf (unless kv-host (dtq--rclone-conf-section remote)))
+                   (host (or kv-host (cdr (assoc "host" conf))))
+                   (user (or kv-user (cdr (assoc "user" conf)))))
+              (when-let* ((sec (and host (dtq--rclone-auth-source-secret host user))))
+                (funcall emit "pass" sec))))
           (let ((result (nreverse vars)))
             (when use-cache
               (puthash remote (cons now result) dtq--rclone-env-cache))
@@ -2135,13 +2292,51 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                           (member machine-key (dtq--job-endpoints j)))))
                dtq--jobs))
 
+(defun dtq--endpoint-local-p (ep)
+  "Return non-nil if endpoint key EP belongs to the local/volume domain."
+  (and (stringp ep)
+       (or (equal ep "local")
+           (string-prefix-p "vol:" ep))))
+
+(defun dtq--job-domain (job)
+  "Return `local' if JOB only touches local/volume endpoints, else `remote'."
+  (let ((eps (dtq--job-endpoints job)))
+    (if (and eps (cl-every #'dtq--endpoint-local-p eps))
+        'local
+      'remote)))
+
+(defun dtq--running-count-in-domain (domain)
+  "Return count of currently active jobs belonging to DOMAIN (`local' or `remote')."
+  (cl-count-if (lambda (j)
+                 (and (dtq--active-p j)
+                      (eq (dtq--job-domain j) domain)))
+               dtq--jobs))
+
+(defun dtq--domain-pool-limit (domain)
+  "Return configured concurrency limit for DOMAIN (`local' or `remote')."
+  (max 1 (if (eq domain 'local)
+             dtq-max-concurrent-local
+           dtq-max-concurrent-remote)))
+
+(defun dtq--pool-available-p (job)
+  "Return non-nil if JOB's domain pool (and optional global cap) has a free slot."
+  (let ((domain (dtq--job-domain job)))
+    (and (< (dtq--running-count-in-domain domain)
+            (dtq--domain-pool-limit domain))
+         (or (not (integerp dtq-max-concurrent-global))
+             (< (dtq--running-count) dtq-max-concurrent-global)))))
+
 (defun dtq--effective-endpoint-limit (ep job)
-  "Return concurrency limit for EP, bounded by explicit caps and global cap."
+  "Return concurrency limit for EP, bounded by explicit, domain, and global caps."
   ;; H-01/M-04: use single resolver so exact/prefix/substring caps are never overridden.
   (let* ((resolved (dtq--resolve-machine-limit ep))
          (base (plist-get resolved :limit))
-         (explicit (plist-get resolved :explicit)))
-    (min dtq-max-concurrent-global
+         (explicit (plist-get resolved :explicit))
+         (pool-cap (dtq--domain-pool-limit (dtq--job-domain job)))
+         (hard-cap (if (integerp dtq-max-concurrent-global)
+                       (min pool-cap dtq-max-concurrent-global)
+                     pool-cap)))
+    (min hard-cap
          (if (and (not explicit)
                   (memq (dtq-job-backend job) '(rsync rsync-remote))
                   (eq (dtq-job-op job) 'copy)
@@ -2192,7 +2387,7 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
   (let ((requeue-pass nil))
     (dolist (job dtq--jobs)
       (when (and (eq (dtq-job-state job) 'queued)
-                 (< (dtq--running-count) dtq-max-concurrent-global))
+                 (dtq--pool-available-p job))
         (when (and (dtq--endpoints-available-p job)
                    (not (dtq--busy-path-p job)))
           (condition-case err
@@ -3597,16 +3792,41 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
   (setq dtq-blitcp-verify (not dtq-blitcp-verify))
   (message "[DTQ] blitcp --verify: %s" (if dtq-blitcp-verify "on" "off")))
 
-(defun dtq-opt-set-max-concurrent-global (n)
-  "Set `dtq-max-concurrent-global' to positive integer N and reschedule."
+(defun dtq-opt-set-max-concurrent-local (n)
+  "Set `dtq-max-concurrent-local' to positive integer N and reschedule."
   (interactive
-   (list (read-number "Global max concurrent transfers (>= 1): "
-                      dtq-max-concurrent-global)))
+   (list (read-number "Local pool max concurrent transfers (>= 1): "
+                      dtq-max-concurrent-local)))
   (unless (and (integerp n) (>= n 1))
-    (user-error "Global concurrency must be an integer >= 1"))
-  (setq dtq-max-concurrent-global n)
+    (user-error "Local concurrency must be an integer >= 1"))
+  (setq dtq-max-concurrent-local n)
   (dtq--schedule)
-  (message "[DTQ] Global max concurrent transfers: %d" n))
+  (message "[DTQ] Local pool max concurrent transfers: %d" n))
+
+(defun dtq-opt-set-max-concurrent-remote (n)
+  "Set `dtq-max-concurrent-remote' to positive integer N and reschedule."
+  (interactive
+   (list (read-number "Remote pool max concurrent transfers (>= 1): "
+                      dtq-max-concurrent-remote)))
+  (unless (and (integerp n) (>= n 1))
+    (user-error "Remote concurrency must be an integer >= 1"))
+  (setq dtq-max-concurrent-remote n)
+  (dtq--schedule)
+  (message "[DTQ] Remote pool max concurrent transfers: %d" n))
+
+(defun dtq-opt-set-max-concurrent-global (n)
+  "Set `dtq-max-concurrent-global' to positive integer N (0 for auto/nil)."
+  (interactive
+   (list (read-number "Global hard cap (0 for auto = local + remote): "
+                      (or dtq-max-concurrent-global 0))))
+  (unless (and (integerp n) (>= n 0))
+    (user-error "Global concurrency must be an integer >= 0 (0 for auto)"))
+  (setq dtq-max-concurrent-global (if (zerop n) nil n))
+  (dtq--schedule)
+  (message "[DTQ] Global hard cap: %s"
+           (if dtq-max-concurrent-global
+               (format "%d" dtq-max-concurrent-global)
+             "auto (local + remote)")))
 
 (defun dtq-opt-cycle-default-conflict-policy ()
   "Cycle `dtq-default-conflict-policy' across overwrite, update, skip, backup."
@@ -3637,6 +3857,8 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
                  dtq-prefer-blitcp-local
                  dtq-blitcp-min-size-bytes
                  dtq-blitcp-verify
+                 dtq-max-concurrent-local
+                 dtq-max-concurrent-remote
                  dtq-max-concurrent-global
                  dtq-default-conflict-policy
                  dtq-echo-area-progress))
@@ -3692,8 +3914,14 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
      :description (lambda () (format "blitcp --verify:  %s" (dtq-opt--fmt dtq-blitcp-verify)))
      :transient t)]
    ["Queue & UI"
+    ("l" dtq-opt-set-max-concurrent-local
+     :description (lambda () (format "Local max jobs:   %s" (dtq-opt--fmt dtq-max-concurrent-local)))
+     :transient t)
+    ("r" dtq-opt-set-max-concurrent-remote
+     :description (lambda () (format "Remote max jobs:  %s" (dtq-opt--fmt dtq-max-concurrent-remote)))
+     :transient t)
     ("g" dtq-opt-set-max-concurrent-global
-     :description (lambda () (format "Global max jobs:  %s" (dtq-opt--fmt dtq-max-concurrent-global)))
+     :description (lambda () (format "Global hard cap:  %s" (dtq-opt--fmt (or dtq-max-concurrent-global 'auto))))
      :transient t)
     ("P" dtq-opt-cycle-default-conflict-policy
      :description (lambda () (format "Conflict policy:  %s" (dtq-opt--fmt dtq-default-conflict-policy)))

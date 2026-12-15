@@ -50,14 +50,17 @@ TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `dtq-max-concurrent-global` | `4` | Global max concurrent transfers |
+| `dtq-max-concurrent-local` | `4` | Local/volume pool max concurrent transfers (isolated from remote) |
+| `dtq-max-concurrent-remote` | `6` | Remote pool max concurrent transfers (SSH/rclone/TRAMP/etc.) |
 | `dtq-machine-concurrency-alist` | `local:1, vol::1, *:2` | Per-machine/volume concurrency limits |
 | `dtq-rsync-parallel-threads` | `1` | Parallel `rsync` shards for multi-source/dir jobs |
 | `dtq-compress-bandwidth-threshold-mbps` | `25.0` | EWMA throughput threshold for adaptive compression |
 | `dtq-rsync-checksum-mode` | `'strict` | `'strict` (`-c`) or `'fast` (copy only; move/backup always `-c`) |
 | `dtq-prefer-blitcp-local` | `nil` | Local `blitcp` mode: `nil`, `'large` (`>= 32 MiB`), or `t` |
 | `dtq-echo-area-progress` | `t` | Throttled non-blocking echo-area progress (`%`, ETA, remaining) |
-| `dtq-rclone-pass-prefix` | `"rclone/"` | `gopass` prefix for `rclone` remote secret projection |
+| `dtq-rclone-pass-prefix` | `"rclone/"` | `gopass` prefix for `rclone` projection (supports `pass://entry[#field]`) |
+| `dtq-rclone-pass-entry-alist` | `nil` | Explicit `(remote . "existing/entry")` mapping without duplicating secrets |
+| `dtq-rclone-auth-source-fallback` | `t` | Fall back to `auth-source-pass` via `host`/`user` from `gopass` or `rclone.conf` |
 
 ## Development & Testing
 
