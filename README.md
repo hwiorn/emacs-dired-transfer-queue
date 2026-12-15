@@ -25,6 +25,7 @@ TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired
   :demand t
   :bind (:map dired-mode-map
               ("C-c q"   . dired-transfer-queue-open)
+              ("C-c o"   . dired-transfer-queue-options)
               ("C-c C-a" . dtq-stage-add)
               ("C-c C-d" . dtq-stage-remove)
               ("C-c C-k" . dtq-stage-clear)
@@ -41,8 +42,9 @@ TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired
 | `p` / `r` / `R` | Pause / Resume / Resume all | `P` / `V` | Cycle conflict policy / Toggle checksum |
 | `x` / `d` / `c` | Cancel / Delete / Clear finished | `t` | Set parallel `rsync` threads |
 | `K` / `J` | Move priority up / down | `u` / `D` | Undo last Trash / Detach handoff |
-| `a` | Re-authenticate | `RET` / `o` | Open transfer log |
-| `g` (`gr` Evil) | Refresh | `q` | Quit window |
+| `a` | Re-authenticate | `O` | Transient options menu (`rsync`/`blitcp`/queue) |
+| `g` (`gr` Evil) | Refresh | `RET` / `o` | Open transfer log |
+| `q` | Quit window | | |
 
 ## Key Options
 

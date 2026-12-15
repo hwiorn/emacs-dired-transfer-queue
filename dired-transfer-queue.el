@@ -43,6 +43,7 @@
 (require 'dired-aux)
 (require 'tramp)
 (require 'tabulated-list)
+(require 'transient)
 
 (declare-function evil-set-initial-state "evil-core" (mode state))
 (declare-function evil-define-key* "evil-core" (state keymap key def &rest bindings))
@@ -3480,6 +3481,231 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
             (when-let* ((script (dtq-job-worker-script worker)))
               (when (file-exists-p script) (delete-file script)))))))))
 
+;;; Transient Options Menu
+
+(defun dtq-opt--cycle (current values)
+  "Return the element after CURRENT in VALUES, wrapping around."
+  (let ((tail (cdr (member current values))))
+    (if tail (car tail) (car values))))
+
+(defun dtq-opt--fmt (val)
+  "Format option VAL for display in the transient menu."
+  (propertize
+   (cond
+    ((null val) "off")
+    ((eq val t) "on")
+    ((symbolp val) (symbol-name val))
+    ((listp val) (mapconcat #'identity val " "))
+    (t (format "%s" val)))
+   'face (if val 'transient-value 'transient-inactive-value)))
+
+(defun dtq-opt-cycle-rsync-whole-file ()
+  "Cycle `dtq-rsync-whole-file' across `auto', t, and nil."
+  (interactive)
+  (setq dtq-rsync-whole-file (dtq-opt--cycle dtq-rsync-whole-file '(auto t nil)))
+  (message "[DTQ] rsync whole-file: %s" (or dtq-rsync-whole-file "off")))
+
+(defun dtq-opt-toggle-rsync-checksum-mode ()
+  "Toggle `dtq-rsync-checksum-mode' between `strict' and `fast'."
+  (interactive)
+  (setq dtq-rsync-checksum-mode
+        (if (eq dtq-rsync-checksum-mode 'strict) 'fast 'strict))
+  (message "[DTQ] rsync checksum mode: %s" dtq-rsync-checksum-mode))
+
+(defun dtq-opt-toggle-rsync-inplace ()
+  "Toggle `dtq-rsync-inplace'."
+  (interactive)
+  (setq dtq-rsync-inplace (not dtq-rsync-inplace))
+  (message "[DTQ] rsync --inplace: %s" (if dtq-rsync-inplace "on" "off")))
+
+(defun dtq-opt-toggle-rsync-append-verify ()
+  "Toggle `dtq-rsync-use-append-verify'."
+  (interactive)
+  (setq dtq-rsync-use-append-verify (not dtq-rsync-use-append-verify))
+  (message "[DTQ] rsync --append-verify: %s" (if dtq-rsync-use-append-verify "on" "off")))
+
+(defun dtq-opt-cycle-rsync-compress-choice ()
+  "Cycle `dtq-rsync-compress-choice' across nil, `auto', `zstd', `lz4', `zlib'."
+  (interactive)
+  (setq dtq-rsync-compress-choice
+        (dtq-opt--cycle dtq-rsync-compress-choice '(nil auto zstd lz4 zlib)))
+  (message "[DTQ] rsync --compress-choice: %s" (or dtq-rsync-compress-choice "default")))
+
+(defun dtq-opt-set-rsync-extra-args (raw)
+  "Set `dtq-rsync-extra-args' from shell-quoted string RAW (empty clears)."
+  (interactive
+   (list (read-string "Extra rsync args (blank to clear): "
+                      (combine-and-quote-strings dtq-rsync-extra-args))))
+  (let ((trimmed (string-trim (or raw ""))))
+    (setq dtq-rsync-extra-args
+          (if (string-empty-p trimmed)
+              nil
+            (split-string-shell-command trimmed)))
+    (message "[DTQ] rsync extra args: %s"
+             (if dtq-rsync-extra-args
+                 (combine-and-quote-strings dtq-rsync-extra-args)
+               "none"))))
+
+(defun dtq-opt-set-ssh-cipher (cipher)
+  "Set `dtq-ssh-cipher' to CIPHER (empty clears to SSH default)."
+  (interactive
+   (list (completing-read
+          "SSH cipher (blank for default): "
+          '("" "aes128-gcm@openssh.com" "chacha20-poly1305@openssh.com" "aes256-gcm@openssh.com")
+          nil nil (or dtq-ssh-cipher ""))))
+  (let ((trimmed (string-trim (or cipher ""))))
+    (setq dtq-ssh-cipher (unless (string-empty-p trimmed) trimmed))
+    (message "[DTQ] SSH cipher: %s" (or dtq-ssh-cipher "default"))))
+
+(defun dtq-opt-set-compress-threshold (mbps)
+  "Set `dtq-compress-bandwidth-threshold-mbps' to MBPS (>= 0; 0 disables)."
+  (interactive
+   (list (read-number "Compression threshold (Mbps, 0 disables): "
+                      dtq-compress-bandwidth-threshold-mbps)))
+  (unless (and (numberp mbps) (>= mbps 0))
+    (user-error "Bandwidth threshold must be >= 0"))
+  (setq dtq-compress-bandwidth-threshold-mbps (float mbps))
+  (message "[DTQ] Compress bandwidth threshold: %.1f Mbps"
+           dtq-compress-bandwidth-threshold-mbps))
+
+(defun dtq-opt-toggle-compress-unknown-wan ()
+  "Toggle `dtq-compress-unknown-wan'."
+  (interactive)
+  (setq dtq-compress-unknown-wan (not dtq-compress-unknown-wan))
+  (message "[DTQ] Compress unknown WAN: %s" (if dtq-compress-unknown-wan "on" "off")))
+
+(defun dtq-opt-cycle-prefer-blitcp ()
+  "Cycle `dtq-prefer-blitcp-local' across nil, `large', and t."
+  (interactive)
+  (setq dtq-prefer-blitcp-local
+        (dtq-opt--cycle dtq-prefer-blitcp-local '(nil large t)))
+  (message "[DTQ] Prefer blitcp local: %s" (or dtq-prefer-blitcp-local "off")))
+
+(defun dtq-opt-set-blitcp-min-size-mib (mib)
+  "Set `dtq-blitcp-min-size-bytes' from MIB (>= 0)."
+  (interactive
+   (list (read-number "blitcp min size (MiB, for `large' mode): "
+                      (/ (float dtq-blitcp-min-size-bytes) (* 1024 1024)))))
+  (unless (and (numberp mib) (>= mib 0))
+    (user-error "blitcp min size must be >= 0"))
+  (setq dtq-blitcp-min-size-bytes (round (* mib 1024 1024)))
+  (message "[DTQ] blitcp min size: %.1f MiB" (/ (float dtq-blitcp-min-size-bytes) (* 1024 1024))))
+
+(defun dtq-opt-toggle-blitcp-verify ()
+  "Toggle `dtq-blitcp-verify'."
+  (interactive)
+  (setq dtq-blitcp-verify (not dtq-blitcp-verify))
+  (message "[DTQ] blitcp --verify: %s" (if dtq-blitcp-verify "on" "off")))
+
+(defun dtq-opt-set-max-concurrent-global (n)
+  "Set `dtq-max-concurrent-global' to positive integer N and reschedule."
+  (interactive
+   (list (read-number "Global max concurrent transfers (>= 1): "
+                      dtq-max-concurrent-global)))
+  (unless (and (integerp n) (>= n 1))
+    (user-error "Global concurrency must be an integer >= 1"))
+  (setq dtq-max-concurrent-global n)
+  (dtq--schedule)
+  (message "[DTQ] Global max concurrent transfers: %d" n))
+
+(defun dtq-opt-cycle-default-conflict-policy ()
+  "Cycle `dtq-default-conflict-policy' across overwrite, update, skip, backup."
+  (interactive)
+  (setq dtq-default-conflict-policy
+        (dtq-opt--cycle dtq-default-conflict-policy '(overwrite update skip backup)))
+  (message "[DTQ] Default conflict policy: %s" dtq-default-conflict-policy))
+
+(defun dtq-opt-toggle-echo-area-progress ()
+  "Toggle `dtq-echo-area-progress'."
+  (interactive)
+  (setq dtq-echo-area-progress (not dtq-echo-area-progress))
+  (message "[DTQ] Echo-area progress: %s" (if dtq-echo-area-progress "on" "off")))
+
+(defun dtq-opt-reset-defaults ()
+  "Reset transfer invocation options to their `defcustom' default values."
+  (interactive)
+  (dolist (sym '(dtq-rsync-whole-file
+                 dtq-rsync-checksum-mode
+                 dtq-rsync-inplace
+                 dtq-rsync-use-append-verify
+                 dtq-rsync-compress-choice
+                 dtq-rsync-parallel-threads
+                 dtq-rsync-extra-args
+                 dtq-ssh-cipher
+                 dtq-compress-bandwidth-threshold-mbps
+                 dtq-compress-unknown-wan
+                 dtq-prefer-blitcp-local
+                 dtq-blitcp-min-size-bytes
+                 dtq-blitcp-verify
+                 dtq-max-concurrent-global
+                 dtq-default-conflict-policy
+                 dtq-echo-area-progress))
+    (when-let* ((std (get sym 'standard-value)))
+      (set sym (eval (car std) t))))
+  (dtq--schedule)
+  (message "[DTQ] Reset transfer options to defaults."))
+
+;;;###autoload (autoload 'dired-transfer-queue-options "dired-transfer-queue" nil t)
+(transient-define-prefix dired-transfer-queue-options ()
+  "Configure `dired-transfer-queue' rsync, blitcp, compression, and queue options."
+  [["rsync"
+    ("w" dtq-opt-cycle-rsync-whole-file
+     :description (lambda () (format "Whole-file (-W): %s" (dtq-opt--fmt dtq-rsync-whole-file)))
+     :transient t)
+    ("c" dtq-opt-toggle-rsync-checksum-mode
+     :description (lambda () (format "Checksum mode:    %s" (dtq-opt--fmt dtq-rsync-checksum-mode)))
+     :transient t)
+    ("i" dtq-opt-toggle-rsync-inplace
+     :description (lambda () (format "Inplace:          %s" (dtq-opt--fmt dtq-rsync-inplace)))
+     :transient t)
+    ("a" dtq-opt-toggle-rsync-append-verify
+     :description (lambda () (format "Append-verify:    %s" (dtq-opt--fmt dtq-rsync-use-append-verify)))
+     :transient t)
+    ("z" dtq-opt-cycle-rsync-compress-choice
+     :description (lambda () (format "Compress choice:  %s" (dtq-opt--fmt (or dtq-rsync-compress-choice 'default))))
+     :transient t)
+    ("t" dtq-ui-set-parallel-threads
+     :description (lambda () (format "Parallel threads: %s" (dtq-opt--fmt dtq-rsync-parallel-threads)))
+     :transient t)
+    ("e" dtq-opt-set-rsync-extra-args
+     :description (lambda () (format "Extra args:       %s" (dtq-opt--fmt dtq-rsync-extra-args)))
+     :transient t)
+    ("s" dtq-opt-set-ssh-cipher
+     :description (lambda () (format "SSH cipher:       %s" (dtq-opt--fmt (or dtq-ssh-cipher 'default))))
+     :transient t)]
+   ["Compression & blitcp"
+    ("b" dtq-opt-set-compress-threshold
+     :description (lambda () (format "Compress Mbps:    %s" (dtq-opt--fmt (format "%.1f" dtq-compress-bandwidth-threshold-mbps))))
+     :transient t)
+    ("W" dtq-opt-toggle-compress-unknown-wan
+     :description (lambda () (format "Compress WAN:     %s" (dtq-opt--fmt dtq-compress-unknown-wan)))
+     :transient t)
+    ("B" dtq-opt-cycle-prefer-blitcp
+     :description (lambda () (format "Prefer blitcp:    %s" (dtq-opt--fmt dtq-prefer-blitcp-local)))
+     :transient t)
+    ("M" dtq-opt-set-blitcp-min-size-mib
+     :description (lambda ()
+                    (format "blitcp min MiB:   %s"
+                            (dtq-opt--fmt (format "%.0f" (/ (float dtq-blitcp-min-size-bytes) (* 1024 1024))))))
+     :transient t)
+    ("v" dtq-opt-toggle-blitcp-verify
+     :description (lambda () (format "blitcp --verify:  %s" (dtq-opt--fmt dtq-blitcp-verify)))
+     :transient t)]
+   ["Queue & UI"
+    ("g" dtq-opt-set-max-concurrent-global
+     :description (lambda () (format "Global max jobs:  %s" (dtq-opt--fmt dtq-max-concurrent-global)))
+     :transient t)
+    ("P" dtq-opt-cycle-default-conflict-policy
+     :description (lambda () (format "Conflict policy:  %s" (dtq-opt--fmt dtq-default-conflict-policy)))
+     :transient t)
+    ("E" dtq-opt-toggle-echo-area-progress
+     :description (lambda () (format "Echo progress:    %s" (dtq-opt--fmt dtq-echo-area-progress)))
+     :transient t)
+    ("0" "Reset defaults" dtq-opt-reset-defaults :transient t)
+    ("q" "Done" transient-quit-one)]])
+
+(defalias 'dtq-options-menu #'dired-transfer-queue-options)
+
 (defun dtq-ui--command-bar ()
   "Build the sticky top command bar string for `header-line-format'."
   (let ((items '(("p" "Pause" dtq-ui-pause-at-point)
@@ -3493,6 +3719,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
                  ("J" "Down" dtq-ui-move-down)
                  ("P" "Policy" dtq-ui-cycle-policy-at-point)
                  ("V" "Verify" dtq-ui-toggle-verify-at-point)
+                 ("O" "Options" dired-transfer-queue-options)
                  ("u" "UndoTrash" dtq-undo-last-trash)
                  ("D" "Detach" dtq-ui-handoff-detached-at-point)
                  ("RET" "Log" dtq-ui-open-log-at-point)
@@ -3594,6 +3821,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
     (define-key map (kbd "P") #'dtq-ui-cycle-policy-at-point)
     (define-key map (kbd "V") #'dtq-ui-toggle-verify-at-point)
     (define-key map (kbd "t") #'dtq-ui-set-parallel-threads)
+    (define-key map (kbd "O") #'dired-transfer-queue-options)
     (define-key map (kbd "u") #'dtq-undo-last-trash)
     (define-key map (kbd "D") #'dtq-ui-handoff-detached-at-point)
     (define-key map (kbd "RET") #'dtq-ui-open-log-at-point)
@@ -3621,6 +3849,7 @@ Pass `C-u C-u' (prefix 16) to bypass the queue."
       (kbd "P") #'dtq-ui-cycle-policy-at-point
       (kbd "V") #'dtq-ui-toggle-verify-at-point
       (kbd "t") #'dtq-ui-set-parallel-threads
+      (kbd "O") #'dired-transfer-queue-options
       (kbd "u") #'dtq-undo-last-trash
       (kbd "D") #'dtq-ui-handoff-detached-at-point
       (kbd "RET") #'dtq-ui-open-log-at-point
