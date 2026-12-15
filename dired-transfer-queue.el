@@ -2041,15 +2041,25 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
 
 ;;; Per-Machine Concurrency Scheduler
 
+(defun dtq--resolve-machine-limit (machine-key)
+  "Resolve concurrency rule for MACHINE-KEY as a plist."
+  (let ((exact (assoc machine-key dtq-machine-concurrency-alist)))
+    (if exact
+        (list :limit (cdr exact) :explicit t :matched-rule (car exact))
+      (let ((sub (cl-find-if (lambda (entry)
+                               (and (not (member (car entry) '("*" "local")))
+                                    (string-match-p (regexp-quote (car entry)) machine-key)))
+                             dtq-machine-concurrency-alist)))
+        (if sub
+            (list :limit (cdr sub) :explicit t :matched-rule (car sub))
+          (let ((wild (assoc "*" dtq-machine-concurrency-alist)))
+            (if wild
+                (list :limit (cdr wild) :explicit nil :matched-rule "*")
+              (list :limit 1 :explicit nil :matched-rule nil))))))))
+
 (defun dtq--machine-limit (machine-key)
   "Return configured max concurrency for MACHINE-KEY."
-  (or (cdr (assoc machine-key dtq-machine-concurrency-alist))
-      (cdr (cl-find-if (lambda (entry)
-                         (and (not (equal (car entry) "*"))
-                              (string-match-p (regexp-quote (car entry)) machine-key)))
-                       dtq-machine-concurrency-alist))
-      (cdr (assoc "*" dtq-machine-concurrency-alist))
-      1))
+  (plist-get (dtq--resolve-machine-limit machine-key) :limit))
 
 (defun dtq--job-endpoints (job)
   "Return deduplicated list of scheduling endpoint keys touched by JOB."
@@ -2124,21 +2134,14 @@ Return `same-host', `direct', or `tunnel', or nil for `tramp-worker'."
                           (member machine-key (dtq--job-endpoints j)))))
                dtq--jobs))
 
-(defun dtq--explicit-machine-limit-p (machine-key)
-  "Return non-nil if MACHINE-KEY matches an explicit non-wildcard cap rule."
-  (or (assoc machine-key dtq-machine-concurrency-alist)
-      (cl-find-if (lambda (entry)
-                    (and (not (equal (car entry) "*"))
-                         (string-prefix-p (car entry) machine-key)))
-                  dtq-machine-concurrency-alist)))
-
 (defun dtq--effective-endpoint-limit (ep job)
   "Return concurrency limit for EP, bounded by explicit caps and global cap."
-  ;; M-04: never override explicit exact/prefix endpoint caps or global cap.
-  (let ((base (dtq--machine-limit ep))
-        (explicit-cap (dtq--explicit-machine-limit-p ep)))
+  ;; H-01/M-04: use single resolver so exact/prefix/substring caps are never overridden.
+  (let* ((resolved (dtq--resolve-machine-limit ep))
+         (base (plist-get resolved :limit))
+         (explicit (plist-get resolved :explicit)))
     (min dtq-max-concurrent-global
-         (if (and (not explicit-cap)
+         (if (and (not explicit)
                   (memq (dtq-job-backend job) '(rsync rsync-remote))
                   (eq (dtq-job-op job) 'copy)
                   (> dtq-rsync-parallel-threads 1))
@@ -2238,7 +2241,11 @@ When SKIP-TUNNEL is non-nil, demote directly to `tramp-worker'."
                 ((eq (dtq-job-state job) 'running)
                  (setf (dtq-job-state job) 'failed
                        (dtq-job-last-error job) (error-message-string err))))
-               (dtq-save-state))
+               ;; M-01: save failure after a launch error must never strand sibling jobs.
+               (condition-case save-err
+                   (dtq-save-state)
+                 (error (message "[DTQ] Launch error save failed for %s: %s"
+                                 (dtq-job-id job) (error-message-string save-err)))))
              (when (eq (car err) 'quit) (signal 'quit nil)))))))
     (when requeue-pass
       (dtq--schedule)))

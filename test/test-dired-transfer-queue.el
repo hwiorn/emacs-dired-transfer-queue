@@ -2281,7 +2281,8 @@
 (ert-deftest dtq-rsync-parallel-threads-shards-and-schedules ()
   "dtq-rsync-parallel-threads > 1 shards multi-file copies and runs shards concurrently."
   (dtq-test--with-clean-state
-    (let ((dtq-rsync-parallel-threads 3)
+    (let ((dtq-machine-concurrency-alist '(("local" . 1) ("*" . 2)))
+          (dtq-rsync-parallel-threads 3)
           (started nil))
       (cl-letf (((symbol-function 'dtq--start-job)
                  (lambda (j) (push (dtq-job-id j) started))))
@@ -2389,7 +2390,8 @@
       (should-not (member "-W" (dtq--build-rsync-command j-res))))
     ;; M-04: explicit global cap is never exceeded by dtq-rsync-parallel-threads
     (setq dtq--jobs nil)
-    (let ((dtq-max-concurrent-global 2)
+    (let ((dtq-machine-concurrency-alist '(("local" . 1) ("*" . 2)))
+          (dtq-max-concurrent-global 2)
           (dtq-rsync-parallel-threads 6)
           (started nil))
       (cl-letf (((symbol-function 'dtq--start-job) (lambda (j) (push (dtq-job-id j) started))))
@@ -2463,6 +2465,75 @@
         (dtq-enqueue 'copy '("/tmp/f1" "/tmp/f2" "/tmp/f3") "/ssh:u@nas-01.local:/backup/")
         (should (= 3 (length dtq--jobs)))
         (should (= 1 (length started)))))))
+
+(ert-deftest dtq-substring-cap-honored ()
+  "H-01: Hostname substring cap like (\"nas\" . 1) is never overridden by parallel threads."
+  (dtq-test--with-clean-state
+    (let ((dtq-machine-concurrency-alist '(("nas" . 1) ("*" . 2)))
+          (dtq-max-concurrent-global 4)
+          (dtq-rsync-parallel-threads 4)
+          (started nil))
+      (cl-letf (((symbol-function 'dtq--start-job) (lambda (j) (push (dtq-job-id j) started))))
+        (dtq-enqueue 'copy '("/tmp/f1" "/tmp/f2" "/tmp/f3") "/ssh:u@nas-01.local:/backup/")
+        (should (= 3 (length dtq--jobs)))
+        (should (= 1 (length started)))))))
+
+(ert-deftest dtq-launch-save-error-does-not-strand-siblings ()
+  "M-01: State save failure inside launch error handler never strands sibling jobs."
+  (dtq-test--with-clean-state
+    (let* ((j1 (dtq--make-job :op 'copy :sources '("/tmp/a") :dest "/tmp/out1/"))
+           (j2 (dtq--make-job :op 'copy :sources '("/tmp/b") :dest "/tmp/out2/"))
+           (started nil))
+      (setq dtq--jobs (list j1 j2))
+      (cl-letf (((symbol-function 'dtq-save-state) (lambda () (error "disk full")))
+                ((symbol-function 'dtq--start-job)
+                 (lambda (j)
+                   (if (eq j j1)
+                       (error "spawn failed")
+                     (push (dtq-job-id j) started)))))
+        (dtq--schedule)
+        (should (eq 'failed (dtq-job-state j1)))
+        (should (member (dtq-job-id j2) started))))))
+
+(ert-deftest dtq-probe-survives-real-launch ()
+  "M-02/R-01: Real dtq--start-job + dtq--launch-job path preserves probe generation."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy
+                              :sources '("/ssh:alice@hostA:/srv/a.bin")
+                              :dest "/ssh:bob@hostB:/backup/"))
+          (probe-sentinels nil))
+      (setf (dtq-job-backend job) 'tramp-worker
+            (dtq-job-preferred-backend job) 'rsync-remote
+            (dtq-job-fallback-count job) 1
+            (dtq-job-last-probe-at job) 0.0)
+      (setq dtq--jobs (list job))
+      (cl-letf (((symbol-function 'dtq-save-state) #'ignore)
+                ((symbol-function 'process-id) (lambda (_p) 9999))
+                ((symbol-function 'process-status) (lambda (_p) 'exit))
+                ((symbol-function 'process-exit-status) (lambda (_p) 0))
+                ((symbol-function 'make-process)
+                 (lambda (&rest plist)
+                   (when (string-prefix-p "dtq-probe-" (plist-get plist :name))
+                     (push (plist-get plist :sentinel) probe-sentinels))
+                   'fake-proc)))
+        (dtq--schedule)
+        (should (= 1 (length probe-sentinels)))
+        (funcall (car probe-sentinels) 'fake-proc "finished\n")
+        (should (dtq-job-pending-promotion job))))))
+
+(ert-deftest dtq-manual-resume-disables-whole-file ()
+  "M-03/R-02: Public dtq-resume-job disables -W on resumed LAN run while first run keeps -W."
+  (dtq-test--with-clean-state
+    (let ((job (dtq--make-job :op 'copy :sources '("/tmp/a.bin") :dest "/ssh:u@nas.local:/d/"))
+          (cmds nil))
+      (setq dtq--jobs (list job))
+      (cl-letf (((symbol-function 'dtq--start-job)
+                 (lambda (j) (push (dtq--build-rsync-command j) cmds))))
+        (dtq--schedule)
+        (should (member "-W" (car cmds)))
+        (setf (dtq-job-state job) 'resumable)
+        (dtq-resume-job job)
+        (should-not (member "-W" (car cmds)))))))
 
 (provide 'test-dired-transfer-queue)
 ;;; test-dired-transfer-queue.el ends here
