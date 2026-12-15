@@ -1,22 +1,18 @@
 # emacs-dired-transfer-queue
 
-TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired with per-machine concurrency scheduling, 3-tier TRAMP/rsync/rclone/container routing, `gopass`/`auth-source-pass` secret projection, and queued Trash/Delete/Undo support.
+TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired (Emacs 29.1+).
 
 ## Features
 
-- **Per-Machine & Per-Volume Concurrency Scheduler**: Runs transfers to different hosts or mounted volumes (`ssh:<host>`, `rclone:<remote>`, `vol:<volume>`, `local`) in parallel while serializing jobs targeting the same host or disk.
-- **3-Tier TRAMP Router + Fast-Path Promotion**:
-  - **Tier 1 (`rsync`)**: Local, cross-volume, SSH/SCP/RSYNC/RPC, and multi-hop TRAMP paths (`tramp-compute-multi-hops` -> `ssh -J`). Auto-disables compression on same-machine transfers and enables `-z --skip-compress=...` on remote/multi-hop transfers. Auto-detects GNU rsync 3.1+ vs macOS `openrsync`.
-  - **Tier 2 (`rclone` & Containers)**: Direct `rclone copy/move` for `/rclone:<remote>:/path` and container CLIs for `docker`/`podman`/`incus`/`lxd`.
-  - **Tier 3 (`tramp-worker`)**: Async `emacs -Q --batch` fallback with serialized `tramp-default-proxies-alist`, `tramp-connection-properties`, `auth-source-pass`, and `tramp-rpc` load-path. Automatically probes and promotes back to `rsync`/`rclone` when connectivity recovers.
-- **Zero-Reauth Secret Bridge (`auth-source-pass` + `gopass`)**:
-  - SSH subprocesses use a `0700` `SSH_ASKPASS` helper (`gopass` -> `pass` fallback).
-  - `rclone` remotes project `gopass` entries (`rclone/<remote>`) directly into `RCLONE_CONFIG_<REMOTE>_*` env vars (obscuring `pass` via stdin) and `RCLONE_CONFIG_PASS` on each invocation so secret rotations take effect immediately without storing secrets in `rclone.conf`.
-- **Crash-Safe Atomic Persistence**: Persists queue state and Trash undo stack atomically (`0600`) to `cache/dired-transfer-queue.eld`. Interrupted `RUNNING` jobs recover cleanly as `RESUMABLE` on Emacs restart.
-- **Dired `C`/`R`/`D`/`x`/Undo Integration & Staging Cart**:
-  - Same-machine/same-volume `R` stays instant O(1) rename; cross-volume `R`, all `C`, `D`/`x` (Trash or permanent Delete), and Trash Undo route through the queue (`C-u C-u` bypasses).
-  - Multi-directory staging cart (`dtq-stage-add` / `dtq-stage-dispatch-copy` / `dtq-stage-dispatch-move`).
-- **Dedicated `*Dired Transfer Queue*` UI**: Sticky top command bar (`header-line-format`) + full Evil (`normal`/`motion`) keybindings.
+- **3-Tier Routing + Remote-to-Remote & Auto-Promotion**
+  - **Tier 1 (`rsync` / `rsync-remote` / `blitcp`)**: Local, cross-volume, SSH/SCP/RSYNC/RPC, multi-hop TRAMP (`ssh -J`), and direct/tunneled `hostA -> hostB` transfers. Optional local `blitcp` fast-path (`nil` / `'large` >= 32 MiB / `t`) with automatic `rsync` fallback.
+  - **Tier 2 (`rclone` / Containers)**: Direct `rclone copy/move` for `/rclone:<remote>:/path` and CLI transfers for `docker`/`podman`/`incus`/`lxd`.
+  - **Tier 3 (`tramp-worker`)**: Async `emacs -Q --batch` fallback preserving TRAMP proxies, `auth-source-pass`, and `tramp-rpc`, automatically promoting back to `rsync`/`rclone` when connectivity recovers.
+- **Speed & Adaptive Compression**: Disables SSH compression (`-T -x -o Compression=no`), uses `--whole-file` where beneficial, supports multi-threaded `rsync` sharding (`dtq-rsync-parallel-threads`), and decides compression adaptively from host locality, file extensions, EWMA throughput, and LAN detection.
+- **Per-Machine & Per-Volume Scheduling**: Parallelizes transfers across distinct hosts/volumes (`ssh:<host>`, `rclone:<remote>`, `vol:<volume>`, `local`) while serializing jobs on the same target.
+- **Zero-Reauth Secret Bridge (`gopass` / `auth-source-pass`)**: `0700` `SSH_ASKPASS` helper for SSH; per-invocation `RCLONE_CONFIG_<REMOTE>_*` env projection from `gopass` (`rclone/<remote>`) without writing secrets to `rclone.conf`.
+- **Crash-Safe Persistence & Non-Freezing Progress**: Atomic `0600` state & Trash undo persistence (`cache/dired-transfer-queue.eld`); interrupted jobs resume as `RESUMABLE`. Live `%`, `Remain`, `Speed`, and `ETA` in `*Dired Transfer Queue*`, mode-line, and throttled echo-area.
+- **Dired Integration, Staging Cart & Evil UI**: Transparently queues Dired `C`/`R`/`D`/`x` and Trash Undo (`C-u C-u` bypasses; same-volume `R` stays instant O(1)), multi-directory staging cart, sticky top command bar, and full Evil (`normal`/`motion`) bindings.
 
 ## Installation (Elpaca)
 
@@ -38,7 +34,30 @@ TeraCopy-style asynchronous, crash-resilient file transfer queue for Emacs Dired
   (dired-transfer-queue-mode 1))
 ```
 
-## Testing
+## Queue Keybindings (`*Dired Transfer Queue*`, Emacs & Evil)
+
+| Key | Action | Key | Action |
+|-----|--------|-----|--------|
+| `p` / `r` / `R` | Pause / Resume / Resume all | `P` / `V` | Cycle conflict policy / Toggle checksum |
+| `x` / `d` / `c` | Cancel / Delete / Clear finished | `t` | Set parallel `rsync` threads |
+| `K` / `J` | Move priority up / down | `u` / `D` | Undo last Trash / Detach handoff |
+| `a` | Re-authenticate | `RET` / `o` | Open transfer log |
+| `g` (`gr` Evil) | Refresh | `q` | Quit window |
+
+## Key Options
+
+| Variable | Default | Purpose |
+|----------|---------|---------|
+| `dtq-max-concurrent-global` | `4` | Global max concurrent transfers |
+| `dtq-machine-concurrency-alist` | `local:1, vol::1, *:2` | Per-machine/volume concurrency limits |
+| `dtq-rsync-parallel-threads` | `1` | Parallel `rsync` shards for multi-source/dir jobs |
+| `dtq-compress-bandwidth-threshold-mbps` | `25.0` | EWMA throughput threshold for adaptive compression |
+| `dtq-rsync-checksum-mode` | `'strict` | `'strict` (`-c`) or `'fast` (copy only; move/backup always `-c`) |
+| `dtq-prefer-blitcp-local` | `nil` | Local `blitcp` mode: `nil`, `'large` (`>= 32 MiB`), or `t` |
+| `dtq-echo-area-progress` | `t` | Throttled non-blocking echo-area progress (`%`, ETA, remaining) |
+| `dtq-rclone-pass-prefix` | `"rclone/"` | `gopass` prefix for `rclone` remote secret projection |
+
+## Development & Testing
 
 ```sh
 make compile test clean
